@@ -1,0 +1,73 @@
+================================================================================
+ Buffalo 框架 AI Agent 规则体系使用方式与工具配置指南
+================================================================================
+
+本目录（BuffaloAgentMD/）专门为现代 AI 编码助手定制，旨在彻底消除大模型在编写
+Buffalo 业务代码时的“幻觉”（如盲目退回 EF Core、原生 SQL、Convert.ToInt32、自造 JSON 结构等）。
+
+通过将本目录的规则引入您的业务项目，可以让 Cursor、Antigravity、Claude Code、GitHub Copilot
+等 AI 助手如同 10 年 Buffalo 资深架构师一样输出严谨、规范的代码！
+
+--------------------------------------------------------------------------------
+一、各大主流 AI 编程工具的配置方式：
+--------------------------------------------------------------------------------
+
+1. Google Antigravity（推荐）：
+   - 将本目录下的【AGENTS.md】直接复制到您的业务项目根目录（与 .sln 文件同级）；
+   - Antigravity 会在开启对话时自动加载根目录的 AGENTS.md 作为最高优先级 System Instructions。
+
+2. Cursor：
+   - 方式 A（全自动）：将本目录下的【AGENTS.md】复制到业务项目根目录，并在 Cursor 根目录
+     新建【.cursorrules】文件，将 AGENTS.md 的内容直接粘贴进去；
+   - 方式 B（Cursor Rules 目录）：将本目录中所有 *.md 复制到业务项目的【.cursor/rules/】目录下。
+
+3. Claude Code / Cline：
+   - 将本目录下的【AGENTS.md】复制到业务项目根目录，并重命名为【CLAUDE.md】；
+   - Claude Code 启动时会自动读取并注入上下文。
+
+4. GitHub Copilot：
+   - 在业务项目根目录建立【.github/copilot-instructions.md】；
+   - 将本目录下的【AGENTS.md】内容完整复制到该文件中，团队成员即可全员共享规范。
+
+5. Windsurf / Codeium：
+   - 将本目录下的【AGENTS.md】复制到业务项目根目录，并命名为【.windsurfrules】。
+
+--------------------------------------------------------------------------------
+二、在日常与 AI 对话时的推荐提问技巧（Prompt 范例）：
+--------------------------------------------------------------------------------
+
+当要求 AI 编写具体业务时，可以在提问中指引 AI 参考对应的分册：
+- 场景 1（编写数据查询与分页）：
+  "请参考 Buffalo_Agent_DB_BQL.md，在 AccountBusiness 类中增加一个带姓名模糊查询和分页的
+   QueryAccounts 方法，查询状态必须为 1，按创建时间倒序排列。"
+
+- 场景 2（编写控制器接口）：
+  "请参考 Buffalo_Agent_ArgCommon.md，为 UserController 增加一个登录接口，入参使用 ArgValues 解析
+   account 和 password，调用 AccountBusiness 验证并返回 APIResault 结构。"
+
+- 场景 3（高并发防止超卖）：
+  "请参考 Buffalo_Agent_DB_BQL.md 中的 BQLLockType.LockUpdate，在 OrderBusiness 中编写一个加排它锁
+   扣减库存的方法，确保并发安全。"
+
+- 场景 4（对象存储上传）：
+  "请参考 Buffalo_Agent_Storage.md，使用 FSCreater 创建 OSS 存储实例，编写一个异步保存用户头像的方法。"
+
+- 场景 5（分布式锁）：
+  "请参考 Buffalo_Agent_Cache.md，使用 QueryCacheLockAsync 对指定订单号加 5 秒分布式排它锁。"
+
+--------------------------------------------------------------------------------
+三、文件清单快速导航：
+--------------------------------------------------------------------------------
+- 说明.txt                        - 本体系设计理念与防幻觉原理深度解析
+- 使用方式.txt                    - 本配置指南
+- AGENTS.md                      - 【核心主文件】可直接拷到业务项目根目录的最高宪法
+- Buffalo_Agent_Core.md          - 针对 AI Agent 的完整框架上下文与工程设计体系
+- Buffalo_Agent_DB_BQL.md        - ORM 与 BQL 强类型查询、事务与加锁专用规则卡
+- Buffalo_Agent_Kernel.md        - 底层基础库与高频工具类必用 API 规则卡
+- Buffalo_Agent_ArgCommon.md     - 统一通信协议（APIResault、ArgValues）专用规则卡
+- Buffalo_Agent_Storage.md       - 统一多云对象存储（OSS/COS/OBS/Local）专用规则卡
+- Buffalo_Agent_Cache.md         - 统一缓存与分布式锁（Redis/Memcached/Local）专用规则卡
+- Buffalo_Agent_MQ.md            - 分布式消息队列总线专用规则卡
+- Buffalo_Agent_DBTools.md       - Visual Studio 代码生成插件配合规则（严禁手写实体）
+- Buffalo_Agent_Prompt_Templates.md - 现成的高效提问 Prompt 模版库
+================================================================================

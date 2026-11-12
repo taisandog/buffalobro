@@ -1,0 +1,75 @@
+================================================================================
+ Buffalo 框架 AI Agent 深度适配体系架构说明
+================================================================================
+
+一、为什么必须为 AI 准备专门的规则体系？
+--------------------------------------------------------------------------------
+在实际业务开发中使用 Cursor、Claude Code、GitHub Copilot、Google Antigravity 等 AI 编程助手时，
+开发者经常会遇到严重的代码质量问题与架构脱轨现象：
+
+1. 预训练语料缺失（0% 先验知识）：
+   主流大模型（如 GPT-4o、Claude 3.5 Sonnet、Gemini 1.5 Pro）在海量公开开源仓库中训练，
+   熟悉 Microsoft 官方的 EF Core、Dapper、Newtonsoft.Json、System.Text.Json 等。
+   但 BuffaloCore 是经过企业多年实战迭代的自研高性能体系，大模型在没有上下文引导的情况下
+   对其“一无所知”。
+
+2. 强烈的“惯性退回”与代码幻觉：
+   一旦让 AI 写一个简单的“查询用户信息并返回接口”，AI 的默认惯性会：
+   ❌ 自动手写原生 SQL 拼接：string sql = $"SELECT * FROM User WHERE id={id}";
+   ❌ 自动新建 DbContext 或引入 EF Core / Dapper；
+   ❌ 自动写 Convert.ToInt32(row["id"])，引发空引用异常；
+   ❌ 自行捏造返回结构：return Ok(new { code = 200, msg = "success", data = user });
+   ❌ 引入外部未统一的 SDK（如裸写 Aliyun.OSS 客户端或 StackExchange.Redis）。
+
+3. 破坏既定三层架构与插件生成规范：
+   Buffalo 项目采用 Visual Studio 插件（Buffalo.DBToolsPackage2026）生成实体和 BQL 句柄。
+   AI 不知其约定，甚至会尝试去手写实体映射或新建连接字符串解析器，破坏工程结构。
+
+
+二、BuffaloAgentMD 的核心设计方法论：
+--------------------------------------------------------------------------------
+为了让大模型在 Buffalo 体系下达到 100% 准确调用，本套规则体系采用了三大核心支柱：
+
+【支柱 1：负向红线约束（Negative Constraints）】
+对于大模型而言，明确告知“绝对禁止做什么”往往比“你可以做什么”具有更强的注意力约束力。
+我们在每份规则中都首要声明“严禁事项”：
+- 严禁手写原生 SQL；
+- 严禁自造返回结构；
+- 严禁使用 Convert.ChangeType 等。
+
+【支柱 2：概念映射字典（Concept Mapping Dictionary）】
+将 AI 熟悉的标准 .NET 概念一一映射到 BuffaloCore 的标准实现上：
+- 想要做类型转换  -> 强制映射到 ValueConvertExtend.ConvertValue<T>
+- 想要统一 API 结果 -> 强制映射到 ApiCommon.GetSuccess / APIResault
+- 想要使用缓存/锁   -> 强制映射到 CacheLoader.GetCache + QueryCacheLockAsync
+- 想要对象存储      -> 强制映射到 FSCreater.Create + IFileStorage
+- 想要多条件查询    -> 强制映射到 ScopeList + BQL 语法树
+
+【支柱 3：Golden Snippets（标准黄金代码卡片）】
+给 AI 提供结构精简、可以直接模仿的标准示例代码。大模型具备极强的模式匹配与模仿能力，
+只要给出一小段标准的 BusinessModelBase 查询和 Controller 解析示例，AI 生成的代码便能
+瞬间与现有项目浑然一体。
+
+
+三、文件清单与分工说明：
+--------------------------------------------------------------------------------
+ 1. 说明.txt                        - 本体系设计理念与说明
+ 2. 使用方式.txt                    - 各主流 AI 编程助手工具的配置教程
+ 3. AGENTS.md                      - 【核心必配】单文件全量规则，可直接放入业务项目根目录
+ 4. Buffalo_Agent_Core.md          - 面向 Agent 的系统级架构全貌与行为边界定义
+ 5. Buffalo_Agent_DB_BQL.md        - BQL 强类型查询、排它锁、分页、实体脏属性跟踪专用卡
+ 6. Buffalo_Agent_Kernel.md        - Kernel 底层高频工具、快速反射、并发锁专用卡
+ 7. Buffalo_Agent_ArgCommon.md     - APIResault 规范、ArgValues 参数解析专用卡
+ 8. Buffalo_Agent_Storage.md       - 统一多云对象存储（OSS/COS/OBS/Local）专用卡
+ 9. Buffalo_Agent_Cache.md         - 统一缓存、Redis 与分布式锁专用卡
+10. Buffalo_Agent_MQ.md            - 分布式消息队列总线专用卡
+11. Buffalo_Agent_DBTools.md       - VS 代码生成插件配合规则（严禁手写实体）
+12. Buffalo_Agent_Prompt_Templates.md - 常用业务提问 Prompt 模版卡
+
+
+四、落地最佳实践：
+--------------------------------------------------------------------------------
+1. 在实际业务项目中，最简便的落地方法是将【AGENTS.md】直接放入业务仓库根目录，并将
+   本【BuffaloAgentMD/】目录一并拷贝到业务项目中供 AI 随时阅读引用；
+2. 当 AI 回答有偏差时，只需在对话中提醒：“请遵守 AGENTS.md 中的第 X 条红线”，AI 便会立刻自我修正！
+================================================================================

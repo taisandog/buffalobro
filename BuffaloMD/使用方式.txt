@@ -1,18 +1,28 @@
-请在Agent.MD下加入这段：
+================================================================================
+ BuffaloCore 技术文档库 (BuffaloMD) 使用方式
+================================================================================
 
-Buffalo 底层 API 详细分册（位于根目录 BuffaloMD/）
+一、日常开发查阅：
+--------------------------------------------------------------------------------
+1. 在编写业务层代码时，如需使用特定组件能力，可直接打开对应分册查看：
+   - 编写数据查询 / 分页 / 悲观锁：查阅 BuffaloMD/Buffalo.DB.md
+   - 编写统一返回结果与参数解析：查阅 BuffaloMD/Buffalo.ArgCommon.md
+   - 进行高并发加锁、安全类型转换、快速反射：查阅 BuffaloMD/Buffalo.Kernel.md
+   - 编写文件上传 / 下载逻辑：查阅 BuffaloMD/Buffalo.Storage.md
+   - 使用分布式缓存与分布式锁：查阅 BuffaloMD/Buffalo.QueryCache.md
+   - 使用消息队列生产消费：查阅 BuffaloMD/Buffalo.MQ.md
+   - 使用 Visual Studio 进行代码生成：查阅 BuffaloMD/Buffalo.DBTools.md
 
-编写或调用底层组件（ORM 查询、缓存、存储、MQ、网络等）时，直接参考对应的分册规则：
+二、项目团队工程集成：
+--------------------------------------------------------------------------------
+1. 将 BuffaloMD 目录作为团队内部的技术维基（Wiki）或开发手册直接提交至项目仓库中；
+2. 新员工入职或交接时，通过本目录的 README.md 即可快速纵览 Buffalo 体系的架构全貌；
+3. 后端代码 Review 时，可将各分册中的“核心类与方法详解”及“规范范例”作为审查依据。
 
-BQL 语法与 ORM 查询：BuffaloMD/Buffalo.DB.md
-基础通用工具 / 快速反射 / 锁：BuffaloMD/Buffalo.Kernel.md
-统一 API 返回值 / 参数解析：BuffaloMD/Buffalo.ArgCommon.md
-缓存适配与分布式锁：BuffaloMD/Buffalo.QueryCache.md
-对象存储 (OSS/COS/OBS/本地)：BuffaloMD/Buffalo.Storage.md
-消息队列 (Kafka/RabbitMQ/Redis/MQTT)：BuffaloMD/Buffalo.MQ.md
-MongoDB 操作：BuffaloMD/Buffalo.MongoDB.md
-Socket / IOCP 网络通信：BuffaloMD/Buffalo.IOCP.md
-MySQL 方言适配：BuffaloMD/Buffalo.Data.MySQL.md
-Oracle 方言适配：BuffaloMD/Buffalo.Data.Oracle.md
-PostgreSQL 方言适配：BuffaloMD/Buffalo.Data.PostgreSQL.md
-SQLite 方言适配：BuffaloMD/Buffalo.Data.SQLite.md
+三、AI 助手规则配置提示：
+--------------------------------------------------------------------------------
+如需将 Buffalo 规则接入 Cursor、Copilot、Claude Code 或 Antigravity 等 AI 编程助手，
+请勿直接硬编码或全部塞入 prompt，推荐前往根目录的：
+    buffalobro\BuffaloAgentMD\
+阅读其中的 使用方式.txt 与 说明.txt，获取专门经过优化的 AI 规则文件与配置方案。
+================================================================================
