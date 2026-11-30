@@ -1,19 +1,19 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <GenerateDocumentationFile>True</GenerateDocumentationFile>
     <Authors>taisandog</Authors>
-    <Product>Buffalo.Kernel for .Net Standard 2.0</Product>
+    <Product>Buffalo.Kernel for .Net</Product>
     <Description>Buffalo的通用库</Description>
     <Copyright>taisandog</Copyright>
     <PackageProjectUrl>https://github.com/taisandog</PackageProjectUrl>
-    <Version>2.0.0</Version>
+    <Version>2.0.1</Version>
     <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|AnyCPU'">
     <OutputPath>..\..\..\SourceCode\Release\NetStandard2</OutputPath>
-    <DocumentationFile>..\..\..\SourceCode\Release\NetStandard2\Buffalo.Kernel.xml</DocumentationFile>
   </PropertyGroup>
 
   <ItemGroup>
@@ -21,11 +21,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="9.0.0" />
-    <PackageReference Include="System.Drawing.Common" Version="9.0.0" />
-    <PackageReference Include="System.Reflection.Emit" Version="4.7.0" />
-    <PackageReference Include="System.Reflection.Emit.ILGeneration" Version="4.7.0" />
-    <PackageReference Include="System.Reflection.Emit.Lightweight" Version="4.7.0" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.15" />
   </ItemGroup>
 
 </Project>

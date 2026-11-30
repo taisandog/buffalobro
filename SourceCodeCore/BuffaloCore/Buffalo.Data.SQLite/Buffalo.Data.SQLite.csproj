@@ -1,20 +1,20 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <GenerateDocumentationFile>True</GenerateDocumentationFile>
     <Authors>taisandog</Authors>
     <Company>dogcom</Company>
     <Description>Buffalo.DB的SQLite支持</Description>
     <PackageProjectUrl>https://github.com/taisandog</PackageProjectUrl>
-    <Version>1.6.0</Version>
-    <Product>Buffalo.Data.SQLite  for .Net Standard 2.0</Product>
+    <Version>1.6.1</Version>
+    <Product>Buffalo.Data.SQLite for .Net</Product>
     <PackageReleaseNotes></PackageReleaseNotes>
     <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|AnyCPU'">
     <OutputPath>..\..\..\SourceCode\Release\NetStandard2</OutputPath>
-    <DocumentationFile>..\..\..\SourceCode\Release\NetStandard2\Buffalo.Data.SQLite.xml</DocumentationFile>
   </PropertyGroup>
 
   <ItemGroup>

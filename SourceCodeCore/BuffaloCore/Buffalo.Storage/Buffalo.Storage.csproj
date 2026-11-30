@@ -1,19 +1,19 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <GenerateDocumentationFile>True</GenerateDocumentationFile>
     <Authors>taisandog</Authors>
     <Description>Buffalo存储包(支持阿里云OSS、AWS S3、腾讯云COS、华为云OBS)</Description>
     <Copyright>taisandog</Copyright>
     <PackageProjectUrl>https://github.com/taisandog/buffalobro</PackageProjectUrl>
-    <Product>Buffalo.Storage for .Net Standard 2.1</Product>
-    <Version>2.0.1</Version>
+    <Product>Buffalo.Storage for .Net</Product>
+    <Version>2.0.2</Version>
     <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|AnyCPU'">
     <OutputPath>..\..\..\SourceCode\Release\NetStandard2</OutputPath>
-    <DocumentationFile>..\..\..\SourceCode\Release\NetStandard2\Buffalo.Storage.xml</DocumentationFile>
   </PropertyGroup>
 
   <ItemGroup>
@@ -46,11 +46,20 @@
   </ItemGroup>
 
   <ItemGroup>
-    <PackageReference Include="Aliyun.OSS.SDK.NetCore" Version="2.13.0" />
-    <PackageReference Include="AWSSDK.Core" Version="4.0.7.5" />
-    <PackageReference Include="AWSSDK.S3" Version="4.0.24" />
+    <PackageReference Include="Aliyun.OSS.SDK.NetCore" Version="2.14.1" />
     <PackageReference Include="Huawei.OBS" Version="3.0.4" />
+    <PackageReference Include="log4net" Version="2.0.17" />
     <PackageReference Include="Tencent.QCloud.Cos.Sdk" Version="5.4.51" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
+    <PackageReference Include="AWSSDK.Core" Version="4.0.103" />
+    <PackageReference Include="AWSSDK.S3" Version="4.0.104.12" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <PackageReference Include="AWSSDK.Core" Version="4.1.1.2" />
+    <PackageReference Include="AWSSDK.S3" Version="4.1.3" />
   </ItemGroup>
 
   <ItemGroup>

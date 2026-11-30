@@ -4,7 +4,7 @@ Buffalo 基础库集合，面向 .NET 应用的基础设施组件，覆盖 ORM�
 
 各业务能力采用**统一抽象 + 多后端切换**的设计：业务代码依赖接口，具体实现（Redis / Memcached、Kafka / RabbitMQ、OSS / S3 等）通过配置或工厂选择，便于在不同环境与云厂商之间迁移。
 
-**目标框架：** .NET 8.0  
+**目标框架：** .NET 8.0 / .NET 10.0（多目标）  
 **作者：** taisandog  
 **解决方案：** `BuffaloCore.sln`
 
@@ -33,7 +33,6 @@ Buffalo 基础库集合，面向 .NET 应用的基础设施组件，覆盖 ORM�
 | **Buffalo.Data.Oracle** | Buffalo.DB 的 Oracle 适配 |
 | **Buffalo.Data.PostgreSQL** | Buffalo.DB 的 PostgreSQL 适配 |
 | **Buffalo.Data.SQLite** | Buffalo.DB 的 SQLite 适配 |
-| **Buffalo.Data.DB2** | Buffalo.DB 的 DB2 适配 |
 
 > SQL Server 适配已内置于 `Buffalo.DB`（SqlServer 2K / 2K5 / 2K8 / 2K12 等）。
 
@@ -229,7 +228,6 @@ BuffaloCore/
 ├── Buffalo.Data.Oracle/     # Oracle 适配
 ├── Buffalo.Data.PostgreSQL/ # PostgreSQL 适配
 ├── Buffalo.Data.SQLite/     # SQLite 适配
-├── Buffalo.Data.DB2/        # DB2 适配
 ├── Buffalo.MongoDB/         # MongoDB
 ├── Buffalo.QueryCache/      # 多切换缓存
 ├── Buffalo.Storage/         # 多切换对象存储

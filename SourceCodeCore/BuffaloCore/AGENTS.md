@@ -12,7 +12,7 @@
 2. **历史命名不要“纠正”。** `APIResault`、`ResaultType`、`TreadPoolManager`、`Mass*` 等拼写是既有公开 API，改名会破坏兼容。
 3. **`ValueConvertExtend` / `JsonValueConvertExtend` 在全局命名空间**（无 `namespace`），直接调用即可，不要包进 `Buffalo.Kernel`。
 4. **JSON 用 Newtonsoft.Json**（ArgCommon 已依赖），不要为同一场景引入 `System.Text.Json`。
-5. **目标框架是 `net8.0`。** 不要把项目改回 `netstandard`，也不要无故升到更新的 TFM。
+5. **目标框架是 `net8.0;net10.0` 多目标。** 不要把项目改回 `netstandard`，也不要无故改动 TFM。
 6. **多后端走工厂 + 连接串，不绑具体 SDK。** MQ 用 `MQUnit`，存储用 `FSCreater`/`IFileStorage`，缓存用 `CacheLoader`。
 7. **不要为“通用工具”新建类库。** 通用能力只加到 Kernel / ArgCommon，且须用户明确要求。
 
@@ -61,7 +61,7 @@ BuffaloCore/
 ├── Buffalo.Kernel/          # 无项目依赖；被几乎所有模块引用
 ├── Buffalo.ArgCommon/       # 依赖 Kernel + Newtonsoft.Json
 ├── Buffalo.DB/              # ORM 核心；依赖 Kernel、ArgCommon
-├── Buffalo.Data.*           # DB 方言适配（MySQL/Oracle/PostgreSQL/SQLite/DB2）
+├── Buffalo.Data.*           # DB 方言适配（MySQL/Oracle/PostgreSQL/SQLite）
 ├── Buffalo.QueryCache/      # 缓存适配；依赖 DB
 ├── Buffalo.MongoDB/         # Mongo 封装；依赖 DB
 ├── Buffalo.Storage/         # 对象存储；依赖 ArgCommon（返回 APIResault）
