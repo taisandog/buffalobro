@@ -1,6 +1,7 @@
 ﻿using Buffalo.Kernel;
 using Buffalo.IOCP.DataProtocol;
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Linq;
 using System.Net.Security;
@@ -17,29 +18,41 @@ namespace Buffalo.IOCP.DataProtocol
     {
         
 
-        protected NetByteBuffer _msMessage = null;
+        protected PooledByteBufferWriter? _fragmentBuffer = null;
+
         /// <summary>
-        /// WebSocket分段数据的缓冲
+        /// WebSocket 分片消息的池化重组缓冲区（按需延迟租借内存池）
         /// </summary>
-        public NetByteBuffer BufferMessage
+        public PooledByteBufferWriter FragmentBuffer
         {
             get
             {
-                if (_msMessage == null)
+                if (_fragmentBuffer == null)
                 {
-                    _msMessage = new NetByteBuffer(256);
+                    _fragmentBuffer = new PooledByteBufferWriter();
                 }
-                return _msMessage;
+                return _fragmentBuffer;
             }
         }
+
         /// <summary>
-        /// 判断缓冲区是否为空
+        /// 当前是否正处于多帧分片消息接收过程中（单独标记以正确支持 RFC 6455 空首分片）
+        /// </summary>
+        internal bool IsFragmenting { get; set; } = false;
+
+        /// <summary>
+        /// 当前分片消息的起始帧操作码（用于 RFC 6455 Continuation 帧还原 Text/Binary 类型）
+        /// </summary>
+        internal OperType FragmentOpcode { get; set; } = OperType.Binary;
+
+        /// <summary>
+        /// 判断分片重组缓冲区是否为空
         /// </summary>
         public bool IsWSBufferEmpty
         {
             get
             {
-                return _msMessage == null || _msMessage.Count <= 0;
+                return _fragmentBuffer == null || _fragmentBuffer.WrittenCount <= 0;
             }
         }
 
@@ -140,10 +153,26 @@ namespace Buffalo.IOCP.DataProtocol
 
         public override DataPacketBase Send(byte[] data)
         {
-            WebSocketAdapter adp = _netProtocol as WebSocketAdapter;
-             WebSocketDataPacket dp = _netProtocol.CreateDataPacket(0, false, data,false) as WebSocketDataPacket;
+            WebSocketDataPacket dp = (_netProtocol.CreateDataPacket(0, false, data, false) as WebSocketDataPacket)!;
             _netProtocol.PutSendPacketEvent(dp);
-            
+
+            SendPacket(dp);
+            return dp;
+        }
+
+        /// <summary>
+        /// 发送只读内存切片二进制帧（Pipeline 零拷贝发送）
+        /// </summary>
+        /// <param name="data">只读内存载荷</param>
+        /// <param name="messageType">WebSocket 帧类型，默认 Binary</param>
+        /// <returns>发送的数据包</returns>
+        public WebSocketDataPacket Send(ReadOnlyMemory<byte> data, OperType messageType = OperType.Binary)
+        {
+            WebSocketDataPacket dp = new WebSocketDataPacket(0, false, data, _netProtocol)
+            {
+                WebSocketMessageType = messageType
+            };
+            _netProtocol.PutSendPacketEvent(dp);
             SendPacket(dp);
             return dp;
         }
@@ -174,34 +203,59 @@ namespace Buffalo.IOCP.DataProtocol
         }
 
         /// <summary>
-        /// 服务器握手
+        /// 服务器握手（从字节数组解析）
         /// </summary>
-        /// <param name="content"></param>
-        /// <param name="start"></param>
-        /// <param name="count"></param>
-        /// <returns></returns>
-        public WebSocketHandshake ServerHandshake(byte[] content, int start, int count) 
+        /// <param name="content">握手数据</param>
+        /// <param name="start">起始偏移</param>
+        /// <param name="count">字节数</param>
+        /// <returns>握手解析结果</returns>
+        public WebSocketHandshake ServerHandshake(byte[] content, int start, int count)
         {
             WebSocketHandshake hanshakeInfo = new WebSocketHandshake(content, start, count);
             _hanshakeInfo = hanshakeInfo;
             hanshakeInfo.IsSuccess = hanshakeInfo.HandshakeContent.ContainsKey("Sec-WebSocket-Key");
             return hanshakeInfo;
-            
         }
+
         /// <summary>
-        /// 服务器握手
+        /// 服务器握手（直接从 Pipeline 只读序列解析，零中间 byte[] 拷贝）
         /// </summary>
-        /// <param name="content"></param>
-        /// <param name="start"></param>
-        /// <param name="count"></param>
-        /// <returns></returns>
+        /// <param name="content">HTTP 握手头部序列</param>
+        /// <returns>握手解析结果</returns>
+        public WebSocketHandshake ServerHandshake(in ReadOnlySequence<byte> content)
+        {
+            WebSocketHandshake hanshakeInfo = new WebSocketHandshake(in content);
+            _hanshakeInfo = hanshakeInfo;
+            hanshakeInfo.IsSuccess = hanshakeInfo.HandshakeContent.ContainsKey("Sec-WebSocket-Key");
+            return hanshakeInfo;
+        }
+
+        /// <summary>
+        /// 客户端握手响应校验（从字节数组解析）
+        /// </summary>
+        /// <param name="content">握手响应数据</param>
+        /// <param name="start">起始偏移</param>
+        /// <param name="count">字节数</param>
+        /// <returns>握手解析结果</returns>
         public WebSocketHandshake ClientHandshake(byte[] content, int start, int count)
         {
             WebSocketHandshake hanshakeInfo = new WebSocketHandshake(content, start, count);
             _hanshakeInfo = hanshakeInfo;
             hanshakeInfo.IsSuccess = hanshakeInfo.HandshakeContent.ContainsKey("Sec-WebSocket-Accept");
             return hanshakeInfo;
-            
+        }
+
+        /// <summary>
+        /// 客户端握手响应校验（直接从 Pipeline 只读序列解析，零中间 byte[] 拷贝）
+        /// </summary>
+        /// <param name="content">HTTP 握手响应头部序列</param>
+        /// <returns>握手解析结果</returns>
+        public WebSocketHandshake ClientHandshake(in ReadOnlySequence<byte> content)
+        {
+            WebSocketHandshake hanshakeInfo = new WebSocketHandshake(in content);
+            _hanshakeInfo = hanshakeInfo;
+            hanshakeInfo.IsSuccess = hanshakeInfo.HandshakeContent.ContainsKey("Sec-WebSocket-Accept");
+            return hanshakeInfo;
         }
         public override void SendHeard()
         {
@@ -284,29 +338,14 @@ namespace Buffalo.IOCP.DataProtocol
             return dp;
         }
 
-        public override void Close(bool isHandleMessage = false)
+        internal override void ReleaseReceiveResources()
         {
-            lock (_lokRootObject)
-            {
-                NetByteBuffer msbuff = _msMessage;
-                
-                try
-                {
-                    if (msbuff != null)
-                    {
-                        msbuff.Dispose();
-                    }
-                }
-                catch { }
-                _msMessage = null;
-
-                if (_hanshakeInfo != null) 
-                {
-                    _hanshakeInfo.Dispose();
-                }
-                _hanshakeInfo = null;
-            }
-            base.Close(isHandleMessage);
+            IsFragmenting = false;
+            PooledByteBufferWriter? fragmentBuffer = _fragmentBuffer;
+            _fragmentBuffer = null;
+            fragmentBuffer?.Dispose();
+            _hanshakeInfo?.Dispose();
+            _hanshakeInfo = null;
         }
     }
 }

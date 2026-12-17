@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -59,38 +60,56 @@ namespace Buffalo.IOCP.DataProtocol
         }
 
         /// <summary>
-        /// 握手信息
+        /// 握手信息（从字节数组解析）
         /// </summary>
-        /// <param name="content"></param>
-        public WebSocketHandshake(byte[] content,int start,int count) 
+        /// <param name="content">字节数组</param>
+        /// <param name="start">起始偏移</param>
+        /// <param name="count">字节长度</param>
+        public WebSocketHandshake(byte[] content, int start, int count)
+            : this(Encoding.UTF8.GetString(content, start, count))
         {
-            _dicParam=new Dictionary<string, string>(StringComparer.CurrentCultureIgnoreCase);
-            _dicHandshakeContent=new Dictionary<string, string>(StringComparer.CurrentCultureIgnoreCase);
-            _otherMessage=new List<string>();
-            using (MemoryStream ms = new MemoryStream(content, start, count))
-            {
-                using (StreamReader reader = new StreamReader(ms, Encoding.UTF8))
-                {
-                    string line = null;
-                    while ((line = reader.ReadLine()) != null)
-                    {
-                        if (string.IsNullOrWhiteSpace(line)) 
-                        {
-                            continue;
-                        }
-                        line = line.Trim();
-                        if(line.StartsWith("GET ", StringComparison.CurrentCultureIgnoreCase)) 
-                        {
-                            string prm = line.Substring(4);
-                            
-                            _url = GetUrlInfo(prm, _dicParam);
+        }
 
-                        }
-                        else 
-                        {
-                            FillContentInfo(line, _dicHandshakeContent, _otherMessage);
-                        }
-                    }
+        /// <summary>
+        /// 握手信息（直接从 Pipeline 只读序列解码解析，零中间 byte[] 拷贝）
+        /// </summary>
+        /// <param name="content">HTTP 握手头部只读序列</param>
+        public WebSocketHandshake(in ReadOnlySequence<byte> content)
+            : this(content.IsEmpty ? string.Empty : Encoding.UTF8.GetString(content))
+        {
+        }
+
+        /// <summary>
+        /// 从解码后的握手头部文本逐行解析请求地址、参数与请求头
+        /// </summary>
+        /// <param name="headerText">HTTP 握手头文本</param>
+        private WebSocketHandshake(string headerText)
+        {
+            _dicParam = new Dictionary<string, string>(StringComparer.CurrentCultureIgnoreCase);
+            _dicHandshakeContent = new Dictionary<string, string>(StringComparer.CurrentCultureIgnoreCase);
+            _otherMessage = new List<string>();
+
+            if (string.IsNullOrEmpty(headerText))
+            {
+                return;
+            }
+
+            foreach (ReadOnlySpan<char> rawLine in headerText.AsSpan().EnumerateLines())
+            {
+                ReadOnlySpan<char> trimmed = rawLine.Trim();
+                if (trimmed.IsEmpty)
+                {
+                    continue;
+                }
+                string line = trimmed.ToString();
+                if (line.StartsWith("GET ", StringComparison.CurrentCultureIgnoreCase))
+                {
+                    string prm = line.Substring(4);
+                    _url = GetUrlInfo(prm, _dicParam);
+                }
+                else
+                {
+                    FillContentInfo(line, _dicHandshakeContent, _otherMessage);
                 }
             }
         }

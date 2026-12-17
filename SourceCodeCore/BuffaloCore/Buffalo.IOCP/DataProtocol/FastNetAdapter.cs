@@ -1,314 +1,351 @@
-﻿using Buffalo.Kernel;
-using System;
-using System.Collections.Generic;
-using System.IO;
+﻿using System;
+using System.Buffers;
+using System.Buffers.Binary;
 using System.Net.Sockets;
-using System.Text;
 
 namespace Buffalo.IOCP.DataProtocol
 {
     /// <summary>
     /// ID字节序
     /// </summary>
-    public enum NumberEndianness 
+    public enum NumberEndianness
     {
         /// <summary>
         /// 小端
         /// </summary>
         LittleEndian = 1,
+
         /// <summary>
         /// 大端
         /// </summary>
-        BigEndian =2,
-        
+        BigEndian = 2,
     }
 
+    /// <summary>
+    /// 高性能二进制防粘包协议适配器（基于 System.IO.Pipelines 与 SequenceReader 零拷贝拆包封包）
+    /// </summary>
     public class FastNetAdapter : INetProtocol
     {
         private NumberEndianness _numEndianness = NumberEndianness.LittleEndian;
+
         /// <summary>
-        /// 包id的字节序
+        /// 包id与长度头的字节序
         /// </summary>
         public NumberEndianness NumEndianness
         {
             get { return _numEndianness; }
             set { _numEndianness = value; }
         }
+
         /// <summary>
-        /// 数据包头
+        /// 数据包头魔数
         /// </summary>
-        private byte[] _DATA_HEAD = new byte[] { 0X00, 0X0F };
+        private readonly byte[] _DATA_HEAD = new byte[] { 0X00, 0X0F };
+
         /// <summary>
         /// 包头
         /// </summary>
         public byte[] DATA_HEAD
         {
-            get
-            {
-                return _DATA_HEAD;
-            }
+            get { return _DATA_HEAD; }
         }
 
         /// <summary>
         /// 数据包尾
         /// </summary>
-        public byte[] DATA_TAIL
+        public byte[]? DATA_TAIL
         {
-            get
-            {
-                return null;
-            }
+            get { return null; }
         }
 
         /// <summary>
         /// 数据包空包长度
         /// </summary>
         public int _PACKET_LENGHT = 10;
+
         /// <summary>
         /// 数据包空包长度
         /// </summary>
         public override int PACKET_LENGHT
         {
-            get
+            get { return _PACKET_LENGHT; }
+        }
+
+        /// <summary>
+        /// 单包最大允许的数据体长度（默认 16MB）
+        /// </summary>
+        private int _maxPacketDataLength = 16 * 1024 * 1024;
+
+        /// <summary>
+        /// 单包最大允许的数据体长度（默认 16MB，防止恶意超大长度头耗尽内存）
+        /// </summary>
+        public int MaxPacketDataLength
+        {
+            get { return _maxPacketDataLength; }
+            set
             {
-                return _PACKET_LENGHT;
+                _maxPacketDataLength = value;
+                if (value > 0 && MaxReceiveBufferSize < value + _PACKET_LENGHT)
+                {
+                    MaxReceiveBufferSize = value + _PACKET_LENGHT;
+                }
             }
         }
 
         /// <summary>
-        /// 将数据包输出为数组
+        /// 提取数据包的整型包编号（优先走 FastDataPacket 免字符串解析）
         /// </summary>
-        /// <returns></returns>
+        /// <param name="packet">数据包</param>
+        /// <returns>整型包编号</returns>
+        private static int ExtractPacketId(DataPacketBase packet)
+        {
+            if (packet is FastDataPacket fastPacket)
+            {
+                return fastPacket.PacketIDValue;
+            }
+            return FastDataPacket.GetPacketIdIntValue(packet.PacketID);
+        }
+
+        /// <summary>
+        /// 将数据包直接写入缓冲写入器（零中间数组分配、零 MemoryStream 开销）
+        /// </summary>
+        /// <param name="packet">要发送的数据包</param>
+        /// <param name="writer">目标缓冲写入器</param>
+        public override void WritePacket(DataPacketBase packet, IBufferWriter<byte> writer)
+        {
+            ReadOnlySpan<byte> payload = packet.GetPayloadSpan();
+            int payloadLen = payload.Length;
+            int totalLen = _PACKET_LENGHT + payloadLen;
+
+            Span<byte> dest = writer.GetSpan(totalLen);
+            WriteHeader(dest, ExtractPacketId(packet), payloadLen);
+            if (payloadLen > 0)
+            {
+                payload.CopyTo(dest.Slice(_PACKET_LENGHT));
+            }
+            writer.Advance(totalLen);
+        }
+
+        /// <summary>
+        /// 将数据包输出为字节数组（单次定长数组分配，无 MemoryStream 开销）
+        /// </summary>
+        /// <param name="packet">数据包</param>
+        /// <returns>编码后的字节数组</returns>
         public override byte[] ToArray(DataPacketBase packet)
         {
-            using (MemoryStream stm = new MemoryStream())
+            ReadOnlySpan<byte> payload = packet.GetPayloadSpan();
+            int payloadLen = payload.Length;
+            byte[] result = new byte[_PACKET_LENGHT + payloadLen];
+
+            Span<byte> dest = result.AsSpan();
+            WriteHeader(dest, ExtractPacketId(packet), payloadLen);
+            if (payloadLen > 0)
             {
-                using (BinaryWriter bw = new BinaryWriter(stm))
-                {
-                    bw.Write(_DATA_HEAD);
-                    byte[] packetId = IntToBytes(FastDataPacket.GetPacketIdIntValue(packet.PacketID));
-                    bw.Write(packetId);
-
-                    int len=0;
-
-                    if (packet.Data != null)
-                    {
-                        len = packet.Data.Length;
-                    }
-
-                    byte[] prefixBytes = IntToBytes(len);
-                    bw.Write(prefixBytes);
-                    if (packet.Data != null)
-                    {
-                        bw.Write(packet.Data);
-                    }
-                }
-                return stm.ToArray();
-            }
-        }
-
-        /// <summary>
-        /// 整型转Java字节数组
-        /// </summary>
-        /// <param name="number"></param>
-        /// <returns></returns>
-        private byte[] IntToBytes(int number)
-        {
-            
-            byte[] result = new byte[4];
-            if (_numEndianness == NumberEndianness.BigEndian)
-            {
-                result[0] = (byte)((number >> 24) & 0xFF);
-                result[1] = (byte)((number >> 16) & 0xFF);
-                result[2] = (byte)((number >> 8) & 0xFF);
-                result[3] = (byte)(number & 0xFF);
-            }
-            else 
-            {
-                result[0] = (byte)(number & 0xFF); 
-                result[1] = (byte)((number >> 8) & 0xFF); 
-                result[2] = (byte)((number >> 16) & 0xFF);
-                result[3] = (byte)((number >> 24) & 0xFF);
+                payload.CopyTo(dest.Slice(_PACKET_LENGHT));
             }
             return result;
         }
+
         /// <summary>
-        /// 字节数组转整型
+        /// 将 10 字节协议头写入目标跨度
         /// </summary>
-        /// <param name="number"></param>
-        /// <returns></returns>
-        private int BytesToInt(NetByteBuffer arrayBytes,int startIndex)
+        /// <param name="dest">目标跨度（至少 10 字节）</param>
+        /// <param name="packetId">整型包编号</param>
+        /// <param name="payloadLength">载荷长度</param>
+        private void WriteHeader(Span<byte> dest, int packetId, int payloadLength)
         {
-            int value = 0;
+            _DATA_HEAD.AsSpan().CopyTo(dest);
             if (_numEndianness == NumberEndianness.BigEndian)
             {
-                for (int i = 0; i < 4; i++)
-                {
-                    int num = (3 - i) * 8;
-                    value += (arrayBytes[i + startIndex]) << num;
-                }
+                BinaryPrimitives.WriteInt32BigEndian(dest.Slice(2, 4), packetId);
+                BinaryPrimitives.WriteInt32BigEndian(dest.Slice(6, 4), payloadLength);
             }
-            else 
+            else
             {
-                for (int i = 0; i < 4; i++)
-                {
-                    int num =  i * 8;
-                    value += (arrayBytes[i + startIndex]) << num;
-                }
+                BinaryPrimitives.WriteInt32LittleEndian(dest.Slice(2, 4), packetId);
+                BinaryPrimitives.WriteInt32LittleEndian(dest.Slice(6, 4), payloadLength);
             }
-            return value;
         }
 
-
         /// <summary>
-        /// 根据数据格式化一个包,如果数据长度小于最小返回null
+        /// 根据完整原始报文数组格式化一个数据包,如果数据长度小于最小包长则返回 null
         /// </summary>
-        /// <param name="data">数据</param>
-        /// <returns>失败返回null</returns>
-        public FastDataPacket Format(int packetId, byte[] data)
+        /// <param name="packetId">包编号</param>
+        /// <param name="data">包含协议头的完整报文数据</param>
+        /// <returns>失败返回 null</returns>
+        public FastDataPacket? Format(int packetId, byte[]? data)
         {
             if (data == null || data.Length < _PACKET_LENGHT)
             {
                 return null;
             }
-            FastDataPacket packet = null;
-            //判断是否为空包
+            FastDataPacket packet;
             if (data.Length == _PACKET_LENGHT)
             {
-                packet = new FastDataPacket(packetId, null, false, this);
+                packet = new FastDataPacket(packetId, (byte[]?)null, false, this);
             }
             else
             {
                 byte[] da = new byte[data.Length - _PACKET_LENGHT];
-                Array.Copy(data, _PACKET_LENGHT, da, 0, da.Length);
+                Buffer.BlockCopy(data, _PACKET_LENGHT, da, 0, da.Length);
                 packet = new FastDataPacket(packetId, da, false, this);
             }
             packet.IsHeart = packetId <= 0;
             return packet;
         }
 
-       
-        private const int MaxLen = 1024 * 1024 * 1024;
-
-        private object _lokRootObject = new object();
         /// <summary>
-        /// 判断数据是否合法,并进行一次数据解析
+        /// 在异常数据流中向量化搜索下一个合法包头并推进序列切片
         /// </summary>
-        /// <returns>是否进行下一次判断</returns>
-        public override bool IsDataLegal(out DataPacketBase recPacket, ClientSocketBase socket)
+        /// <param name="buffer">当前可读序列（方法内部会丢弃包头前的无效字节）</param>
+        /// <returns>若已对齐到完整包头则返回 true；若尚未收到完整包头需等待后续数据则返回 false</returns>
+        private bool ResyncToPacketHeader(ref ReadOnlySequence<byte> buffer)
         {
-            recPacket = null;
-            NetByteBuffer bufferData = socket.BufferData;
-            DataManager dataManager = socket.DataManager;
-            //检查是否达到最小包长度
-            if (bufferData.Count < _PACKET_LENGHT)
+            SequenceReader<byte> reader = new SequenceReader<byte>(buffer);
+            // 起始位置已确定不匹配包头，跳过首字节继续向量化查找包头首字节
+            reader.Advance(1);
+
+            byte firstHeadByte = _DATA_HEAD[0];
+            ReadOnlySpan<byte> headSpan = _DATA_HEAD;
+
+            while (reader.TryAdvanceTo(firstHeadByte, advancePastDelimiter: false))
             {
-                return false;
-            }
-            //检查包头是否正确，出错就重新寻找包头
-            if (bufferData[0] != _DATA_HEAD[0] || bufferData[1] != _DATA_HEAD[1])
-            {
-                for (int i = 2; i < bufferData.Count - 1; i++)
+                if (reader.Remaining < headSpan.Length)
                 {
-                    if (bufferData[i] == _DATA_HEAD[0] && bufferData[i + 1] == _DATA_HEAD[1])
-                    {
-
-                        bufferData.RemoveHeadBytes(i);
-                        return true;
-                    }
-                    if (i == bufferData.Count - 2)//没有找到数据包头,清空缓存
-                    {
-                        bufferData.Clear();
-                        return false;
-                    }
+                    // 包头首字节恰好在当前接收末尾，保留该末尾字节等待下一批 TCP 数据拼合验证
+                    buffer = buffer.Slice(reader.Position);
+                    return false;
                 }
-            }
-
-            int packetId= BytesToInt(bufferData, 2);
-            if (packetId < 0) //错误长度.丢弃包头
-            {
-                bufferData.RemoveHeadBytes(2);
-                return true;
-            }
-            //检查收到的包的长度是否达到
-            int dataLenght = BytesToInt(bufferData, 6);// new byte[] { bufferData[2], bufferData[3], bufferData[4], bufferData[5] });
-            if (dataLenght >= MaxLen) //错误长度.丢弃包头
-            {
-                bufferData.RemoveHeadBytes(2);
-                return true;
-            }
-            int totalLen = dataLenght + _PACKET_LENGHT;//总长度
-            if (bufferData.Count < totalLen)//只有半包，并非完整包，退出，等待下一轮
-            {
-                return false;
-            }
-
-
-
-            //检查通过，从缓存中取出数据，开始进行数据操作
-            byte[] tempdata = new byte[totalLen];
-
-            bufferData.ReadBytes(0, tempdata, 0, tempdata.Length);
-
-            bufferData.RemoveHeadBytes(totalLen);
-
-            //socket.LastReceiveTime = DateTime.Now;
-
-            
-            FastDataPacket dataPacket = Format(packetId, tempdata);
-            
-            if (socket.HasReceiveDataHandle)
-            {
-                lock (_lokRootObject)
+                if (reader.IsNext(headSpan, advancePast: false))
                 {
-                    if (dataManager != null)
-                    {
-                        recPacket = dataPacket;
-                    }
+                    buffer = buffer.Slice(reader.Position);
+                    return true;
                 }
+                reader.Advance(1);
             }
 
-
-            return true;
+            // 整个缓冲区均无合法包头，全部丢弃归还内存池
+            buffer = buffer.Slice(buffer.End);
+            return false;
         }
 
+        /// <summary>
+        /// 从 Pipeline 只读序列中零拷贝解析一个 FastNet 数据包
+        /// </summary>
+        /// <param name="buffer">当前可读序列，解析消费后推进切片</param>
+        /// <param name="socket">客户端连接</param>
+        /// <param name="recPacket">解析出的数据包</param>
+        /// <returns>是否可继续尝试解析下一包</returns>
+        public override bool TryParsePacket(ref ReadOnlySequence<byte> buffer, ClientSocketBase socket, out DataPacketBase? recPacket)
+        {
+            recPacket = null;
+            if (buffer.Length < _PACKET_LENGHT)
+            {
+                return false;
+            }
 
+            SequenceReader<byte> reader = new SequenceReader<byte>(buffer);
+            if (!reader.IsNext(_DATA_HEAD, advancePast: true))
+            {
+                if (!ResyncToPacketHeader(ref buffer))
+                {
+                    return false;
+                }
+                if (buffer.Length < _PACKET_LENGHT)
+                {
+                    return false;
+                }
+                reader = new SequenceReader<byte>(buffer);
+                reader.Advance(_DATA_HEAD.Length);
+            }
+
+            int packetId;
+            int dataLength;
+            if (_numEndianness == NumberEndianness.BigEndian)
+            {
+                reader.TryReadBigEndian(out packetId);
+                reader.TryReadBigEndian(out dataLength);
+            }
+            else
+            {
+                reader.TryReadLittleEndian(out packetId);
+                reader.TryReadLittleEndian(out dataLength);
+            }
+
+            // 非法包编号或非法长度：丢弃当前假包头重新同步
+            if (packetId < 0 || dataLength < 0 || dataLength >= _maxPacketDataLength)
+            {
+                buffer = buffer.Slice(_DATA_HEAD.Length);
+                return true;
+            }
+
+            long totalLen = (long)_PACKET_LENGHT + dataLength;
+            if (buffer.Length < totalLen)
+            {
+                // 半包，等待后续网络数据到达
+                return false;
+            }
+
+            if (socket.HasReceiveDataHandle && socket.DataManager != null)
+            {
+                ReadOnlySequence<byte> payloadSlice = dataLength > 0
+                    ? buffer.Slice(_PACKET_LENGHT, dataLength)
+                    : ReadOnlySequence<byte>.Empty;
+
+                FastDataPacket dataPacket = new FastDataPacket(packetId, in payloadSlice, dataLength > 0, false, this);
+                dataPacket.IsHeart = packetId <= 0;
+                recPacket = dataPacket;
+            }
+
+            buffer = buffer.Slice(totalLen);
+            return true;
+        }
 
         /// <summary>
         /// 创建数据包
         /// </summary>
-        /// <returns></returns>
-        public override DataPacketBase CreateDataPacket(object packetId,  bool isLost, byte[] data, bool verify)
+        /// <param name="packetId">包编号</param>
+        /// <param name="isLost">是否检测丢包重发</param>
+        /// <param name="data">数据体</param>
+        /// <param name="verify">是否验证</param>
+        /// <returns>FastDataPacket 实例</returns>
+        public override DataPacketBase CreateDataPacket(object packetId, bool isLost, byte[]? data, bool verify)
         {
-            FastDataPacket packet = new FastDataPacket((int)packetId, data, isLost, this);
-            return packet;
+            return new FastDataPacket((int)packetId, data, isLost, this);
         }
 
         /// <summary>
         /// 创建socket连接
         /// </summary>
-        /// <returns></returns>
+        /// <param name="socket">底层 Socket</param>
+        /// <param name="maxSendPool">最大发送队列</param>
+        /// <param name="maxLostPool">最大重发队列</param>
+        /// <param name="heartManager">心跳管理器</param>
+        /// <param name="isServerSocket">是否服务端连接</param>
+        /// <param name="certConfig">TLS 证书配置</param>
+        /// <returns>FastClientSocket 实例</returns>
         public override ClientSocketBase CreateClientSocket(Socket socket, int maxSendPool = 15, int maxLostPool = 15,
-            HeartManager heartManager = null, bool isServerSocket = false, SocketCertConfig certConfig = null)
+            HeartManager? heartManager = null, bool isServerSocket = false, SocketCertConfig? certConfig = null)
         {
-            FastClientSocket ret = new FastClientSocket(socket, maxSendPool, maxLostPool, heartManager, isServerSocket, this ,certConfig);
-            return ret;
+            return new FastClientSocket(socket, maxSendPool, maxLostPool, heartManager, isServerSocket, this, certConfig);
         }
 
-
-        public override bool IsEmptyPacketId(string packetId)
+        /// <summary>
+        /// 判断是否为空包编号
+        /// </summary>
+        /// <param name="packetId">包编号</param>
+        /// <returns>为空或 0 返回 true</returns>
+        public override bool IsEmptyPacketId(string? packetId)
         {
-            if(string.IsNullOrWhiteSpace(packetId) || packetId == "0") 
-            {
-                return true;
-            }
-            return false;
+            return string.IsNullOrWhiteSpace(packetId) || packetId == "0";
         }
 
-
-        public override int BufferLength 
+        /// <summary>
+        /// 默认单次缓冲段大小提示（4KB 与内存池标准块对齐）
+        /// </summary>
+        public override int BufferLength
         {
-            get { return 1024; }
+            get { return 4096; }
         }
     }
 }
