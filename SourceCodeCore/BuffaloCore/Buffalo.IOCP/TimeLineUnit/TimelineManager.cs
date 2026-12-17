@@ -1,166 +1,250 @@
-﻿using GameBoxIOCP.Sources.TimeLineUnit;
-using Buffalo.IOCP.DataProtocol;
+﻿using Buffalo.IOCP.DataProtocol;
+using GameBoxIOCP.Sources.TimeLineUnit;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
+using System.Threading;
 
 namespace Buffalo.Kernel.Collections
 {
-    public class TimelineManager:IDisposable
+    /// <summary>维护连接注册表。每次注册使用独立节点，旧节点的取消或完成不会影响新注册。</summary>
+    public class TimelineManager : IDisposable
     {
-        /// <summary>
-        /// 所有客户端
-        /// </summary>
-        private ConcurrentDictionary<ClientSocketBase, TimeIndexColl> _clients = null;
-        /// <summary>
-        /// 所有客户端
-        /// </summary>
-        public ConcurrentDictionary<ClientSocketBase, TimeIndexColl> Clients
+        private readonly object _gate = new object();
+        private int _time;
+        private volatile int _scale;
+        private readonly bool _managed;
+        private volatile bool _disposed;
+        private TimingCircle<ClientSocketBase>? _polling;
+        private readonly ConcurrentQueue<(TimeIndexColl Item, bool Completed)> _changes = new();
+
+        /// <summary>连接总表。请通过 AddClient 和 RemoveSocket 修改注册关系。</summary>
+        public ConcurrentDictionary<ClientSocketBase, TimeIndexColl> Clients { get; } = new();
+
+        /// <summary>刻度（毫秒）。</summary>
+        public int Scale => _scale;
+
+        /// <summary>创建支持按槽巡检的连接注册表，时间和刻度单位均为毫秒。</summary>
+        public TimelineManager(int time, int scale) : this(time, scale, false)
         {
-            get { return _clients; }
         }
 
-        /// <summary>
-        /// 重发时间集合
-        /// </summary>
-        private TimingCircle<ClientSocketBase> _checkTime;
-
-       
-
-        private int _scale;
-        /// <summary>
-        /// 刻度
-        /// </summary>
-        public int Scale 
+        internal TimelineManager(int time, int scale, bool managed)
         {
-            get { return _scale; }
-        }
-
-        /// <summary>
-        /// 时间类管理
-        /// </summary>
-        /// <param name="time">一轮总时间</param>
-        /// <param name="scale">刻度</param>
-        public TimelineManager(int time, int scale)
-        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(scale);
+            _time = time;
             _scale = scale;
-            _clients = new ConcurrentDictionary<ClientSocketBase, TimeIndexColl>();
-
-            _checkTime = new TimingCircle<ClientSocketBase>(time, scale);
-
-
-
+            _managed = managed;
+            if (!managed)
+            {
+                _polling = new TimingCircle<ClientSocketBase>(time, scale);
+            }
         }
-        /// <summary>
-        /// 重置时间
-        /// </summary>
-        /// <param name="time"></param>
+
+        internal void Configure(int time, int scale)
+        {
+            lock (_gate)
+            {
+                _time = time;
+                _scale = scale;
+                _polling?.Dispose();
+                _polling = null;
+            }
+        }
+
+        // 仅旧版调用方主动要求巡检时才创建兼容视图，不能推进心跳线程的游标。
+        private TimingCircle<ClientSocketBase> Polling
+        {
+            get
+            {
+                if (_polling == null)
+                {
+                    _polling = new TimingCircle<ClientSocketBase>(_time, Scale);
+                    foreach (var pair in Clients)
+                    {
+                        pair.Value.PollingIndex = _polling.AddValue(pair.Key);
+                    }
+                }
+                return _polling;
+            }
+        }
+
+        /// <summary>重设巡检视图的时间基准。</summary>
         public void Reset(long time)
         {
-            if (_checkTime != null)
+            lock (_gate)
             {
-                _checkTime.Reset(time);
+                if (!_disposed)
+                {
+                    Polling.Reset(time);
+                }
             }
-           
         }
 
-        /// <summary>
-        /// 添加客户端
-        /// </summary>
-        /// <param name="socket"></param>
-        /// <returns></returns>
+        /// <summary>添加连接，重复注册时返回 false。</summary>
         public bool AddClient(ClientSocketBase socket)
         {
-            TimeIndexColl indexColl = new TimeIndexColl();
-            if (!_clients.TryAdd(socket, indexColl))
+            lock (_gate)
             {
+                if (_disposed)
+                {
+                    return false;
+                }
+                var item = new TimeIndexColl(socket);
+                if (_managed && Interlocked.CompareExchange(ref socket.ScheduleOwner, this, null) != null)
+                {
+                    return false;
+                }
+                // 先发布归属再复查关闭状态，避免与 Close 交错时留下孤立注册。
+                if ((_managed && socket.IsClosing) || !Clients.TryAdd(socket, item))
+                {
+                    if (_managed)
+                    {
+                        Interlocked.CompareExchange(ref socket.ScheduleOwner, null, this);
+                    }
+                    return false;
+                }
+                if (_polling != null)
+                {
+                    item.PollingIndex = _polling.AddValue(socket);
+                }
+                if (_managed)
+                {
+                    Request(item);
+                }
+                else
+                {
+                    item.TimeIndex = item.PollingIndex;
+                }
+                return true;
+            }
+        }
+
+        /// <summary>移除注册，同时清理指定的巡检槽。</summary>
+        public bool RemoveSocket(ClientSocketBase socket, ConcurrentDictionary<ClientSocketBase, bool>? forceDelete = null)
+        {
+            lock (_gate)
+            {
+                forceDelete?.TryRemove(socket, out _);
+                return Clients.TryGetValue(socket, out var item) && Remove(item);
+            }
+        }
+
+        internal bool Remove(TimeIndexColl item, long? timeoutObserved = null)
+        {
+            lock (_gate)
+            {
+                if (!IsCurrent(item) ||
+                    (timeoutObserved.HasValue && !item.Connection.TryClaimTimeout(timeoutObserved.Value)))
+                {
+                    return false;
+                }
+                var socket = item.Connection;
+                item.Cancelled = true;
+                Clients.TryRemove(socket, out _);
+                _polling?.DeleteValue(socket, item.PollingIndex);
+                if (_managed)
+                {
+                    Interlocked.CompareExchange(ref socket.ScheduleOwner, null, this);
+                    Request(item);
+                }
+                return true;
+            }
+        }
+
+        internal bool IsCurrent(TimeIndexColl item)
+        {
+            return !_disposed && !item.Cancelled && item.Connection != null &&
+                Clients.TryGetValue(item.Connection, out var current) && current == item;
+        }
+
+        internal void Request(ClientSocketBase socket)
+        {
+            if (Clients.TryGetValue(socket, out var item))
+            {
+                Request(item);
+            }
+        }
+
+        internal void Request(TimeIndexColl item)
+        {
+            // 合并相同注册的连续通知。执行中的节点由完成通知统一重新计算。
+            if (!_disposed && item.Connection != null && Interlocked.Exchange(ref item.Pending, 1) == 0)
+            {
+                _changes.Enqueue((item, false));
+            }
+        }
+
+        internal void Complete(TimeIndexColl item)
+        {
+            if (!_disposed)
+            {
+                _changes.Enqueue((item, true));
+            }
+        }
+
+        internal bool TryTakeChange(out TimeIndexColl item)
+        {
+            if (!_changes.TryDequeue(out var change))
+            {
+                item = null!;
                 return false;
             }
-            indexColl.Socket = socket;
-            if (_checkTime != null)
+            item = change.Item;
+            if (change.Completed)
             {
-                indexColl.TimeIndex = _checkTime.AddValue(socket);
+                item.Executing = false;
             }
-
-            
-            return true;
-        }
-        /// <summary>
-        /// 移除客户端
-        /// </summary>
-        /// <param name="socket">连接</param>
-        /// <param name="forceDelete">需要从此集合强行删除</param>
-        /// <returns></returns>
-        public bool RemoveSocket(ClientSocketBase socket, ConcurrentDictionary<ClientSocketBase, bool> forceDelete = null)
-        {
-            if (forceDelete != null)
+            else
             {
-                forceDelete.TryRemove(socket, out _);
-            }
-
-            TimeIndexColl indexColl = null;
-            if (!_clients.TryRemove(socket, out indexColl))
-            {
-                return false;
-            }
-
-            if (_checkTime != null && indexColl.TimeIndex > 0)
-            {
-                _checkTime.DeleteValue(socket, indexColl.TimeIndex);
+                Interlocked.Exchange(ref item.Pending, 0);
             }
             return true;
         }
 
-        /// <summary>
-        /// 移动到此时间
-        /// </summary>
-        /// <param name="curTime">时间</param>
-        /// <param name="queItems">填充列表</param>
-        private void MoveToTime(long curTime, TimingCircle<ClientSocketBase> timeCircle, Queue<ConcurrentDictionary<ClientSocketBase, bool>> queItems)
-        {
-            if(timeCircle == null) 
-            {
-                return;
-            }
-            timeCircle.MoveToTime(curTime, queItems);
-        }
-       
-        /// <summary>
-        /// 过期时间线移动到此时间
-        /// </summary>
-        /// <param name="curTime">时间</param>
-        /// <param name="queItems">填充列表</param>
+        /// <summary>推进兼容巡检视图，不会消费或取消心跳任务。</summary>
         public void MoveToTimeCheckTime(long curTime, Queue<ConcurrentDictionary<ClientSocketBase, bool>> queItems)
         {
-            MoveToTime(curTime, _checkTime, queItems);
+            TimingCircle<ClientSocketBase>? polling;
+            lock (_gate)
+            {
+                polling = _disposed ? null : Polling;
+            }
+            polling?.TryMoveToTime(curTime, queItems);
         }
+
+        /// <summary>取消全部连接注册，保留注册表供继续使用。</summary>
         public void Clear()
         {
-            if (_clients != null)
+            lock (_gate)
             {
-                _clients.Clear();
+                foreach (var pair in Clients)
+                {
+                    Remove(pair.Value);
+                }
+                _polling?.Clear();
             }
-            _clients = null;
-
-            if (_checkTime != null)
-            {
-                _checkTime.Clear();
-            }
-            _checkTime = null;
-
-            
         }
 
+        /// <summary>取消全部注册并停止接受新连接。</summary>
         public void Dispose()
         {
-            Clear();
-        }
-        ~TimelineManager() 
-        {
-            Clear();
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+                _disposed = true;
+                foreach (var pair in Clients)
+                {
+                    pair.Value.Cancelled = true;
+                    Interlocked.CompareExchange(ref pair.Key.ScheduleOwner, null, this);
+                }
+                Clients.Clear();
+                _changes.Clear();
+                _polling?.Dispose();
+            }
         }
     }
 }

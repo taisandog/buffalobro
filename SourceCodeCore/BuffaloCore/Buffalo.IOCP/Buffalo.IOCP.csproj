@@ -18,6 +18,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Buffalo.IOCP.Regression" />
     <ProjectReference Include="..\Buffalo.ArgCommon\Buffalo.ArgCommon.csproj" />
     <ProjectReference Include="..\Buffalo.Kernel\Buffalo.Kernel.csproj" />
   </ItemGroup>

@@ -55,6 +55,7 @@ namespace Buffalo.IOCP.DataProtocol
         }
 
         internal int _resendCount = 0;
+        internal long SendTick;
 
         /// <summary>
         /// 当前重发计数

@@ -1,215 +1,187 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading.Tasks;
 
 namespace Buffalo.Kernel.Collections
 {
     /// <summary>
-    /// 时间轴
+    /// 兼容公开的周期巡检接口。已激活的数据每圈返回一次，直到显式删除。
+    /// 心跳管理器使用独立的单次到期时间轮，不需要分配这些并发字典。
     /// </summary>
-    /// <typeparam name="T"></typeparam>
-    public class TimingCircle<T>:IDisposable
+    public class TimingCircle<T> : IDisposable where T : notnull
     {
-        private ConcurrentDictionary<T, bool>[]  _arrTimings;
-        /// <summary>
-        /// 所有数据
-        /// </summary>
-        public ConcurrentDictionary<T, bool>[] AllData 
-        {
-            get 
-            {
-                return _arrTimings;
-            }
-        }
-        /// <summary>
-        /// 刻度
-        /// </summary>
-        private long _scale;
-
-        /// <summary>
-        /// 总时间
-        /// </summary>
-        private long _totalTime;
-        /// <summary>
-        /// 当前索引
-        /// </summary>
-        private int _currentIndex;
-        /// <summary>
-        /// 上次一的刻度
-        /// </summary>
+        /// <summary>保护时间轮推进、延迟添加、删除和清理操作。普通添加无需获取此锁。</summary>
+        private readonly object _gate = new object();
+        /// <summary>每个刻度对应的毫秒数。</summary>
+        private readonly long _scale;
+        /// <summary>按槽位保存已激活的数据，每转一圈巡检一次。</summary>
+        private readonly ConcurrentDictionary<T, bool>[] _arrTimings;
+        /// <summary>按槽位记录待激活数据及其首次到期的绝对刻度，各槽的字典按需创建。</summary>
+        private readonly Dictionary<T, long>?[] _pending;
+        /// <summary>下一刻度要巡检的槽位索引，也是普通添加时的写入位置。</summary>
+        private volatile int _currentIndex;
+        /// <summary>上次推进或重置时的绝对刻度，用于计算本次跨过的刻度数。</summary>
         private long _lastTick;
-        /// <summary>
-        /// 时间轴
-        /// </summary>
-        /// <param name="totalTime">走完一圈的总时间</param>
-        /// <param name="scale">刻度</param>
-        public TimingCircle(long totalTime,long scale) 
+        /// <summary>标记时间轮是否已释放，供普通添加时在写入前后检查。</summary>
+        private volatile bool _disposed;
+
+        /// <summary>所有已激活的槽位。</summary>
+        public ConcurrentDictionary<T, bool>[] AllData => _arrTimings;
+
+        /// <summary>总时间和刻度均以毫秒计。</summary>
+        public TimingCircle(long totalTime, long scale)
         {
-            _totalTime = totalTime;
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(scale);
             _scale = scale;
-            int len = (int)(_totalTime / _scale);
-            if (len <1) 
-            {
-                len = 1;
-            }
-            if (_scale < 1) 
-            {
-                _scale = 1;
-            }
-            _arrTimings = new ConcurrentDictionary<T, bool>[len];
-            for(int i = 0; i < len; i++) 
+            int count = checked((int)Math.Max(1, totalTime / scale));
+            _arrTimings = new ConcurrentDictionary<T, bool>[count];
+            _pending = new Dictionary<T, long>[count];
+            for (int i = 0; i < count; i++)
             {
                 _arrTimings[i] = new ConcurrentDictionary<T, bool>();
             }
         }
 
-        /// <summary>
-        /// 重置到此时间
-        /// </summary>
-        /// <param name="time">跳到此时间刻度</param>
-        public void Reset(long time) 
+        /// <summary>设置时间基准，保留现有周期槽位。</summary>
+        public void Reset(long time)
         {
-            _lastTick = time/_scale;
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                _lastTick = time / _scale;
+            }
         }
 
-        /// <summary>
-        /// 删除值
-        /// </summary>
-        /// <param name="value"></param>
-        /// <param name="index"></param>
+        /// <summary>删除指定槽位中的值，包括尚未到期的数据。</summary>
         public bool DeleteValue(T value, int index)
         {
-
-            ConcurrentDictionary<T, bool> item = _arrTimings[index];
-            return item.TryRemove(value, out _);
-        }
-
-        /// <summary>
-        /// 清除值
-        /// </summary>
-        public void Clear() 
-        {
-            ConcurrentDictionary<T, bool> item = null;
-            for (int i=0;i< _arrTimings.Length; i++) 
+            lock (_gate)
             {
-                item = _arrTimings[i];
-                if (item == null)
+                if (_disposed || (uint)index >= (uint)_arrTimings.Length)
                 {
-                    continue;
+                    return false;
                 }
-                item.Clear();
-                
+                bool pending = _pending[index]?.Remove(value) == true;
+                return _arrTimings[index].TryRemove(value, out _) || pending;
             }
         }
 
-        /// <summary>
-        /// 移动到此时间刻度
-        /// </summary>
-        /// <param name="curTime">时间</param>
-        /// <param name="queItems">填充列表</param>
-        public void MoveToTime(long curTime, Queue<ConcurrentDictionary<T, bool>> queItems)
+        /// <summary>清除全部数据。</summary>
+        public void Clear()
         {
-            long curTick = 0;
-            int moveItems = GetMoveCount(curTime, out curTick);
-            int index = 0;
-            if (moveItems <= 0)
-            {
-                return;
-            }
-
-            ConcurrentDictionary<T, bool> item = null;
-            lock (_arrTimings)
-            {
-                for (int i = 0; i < moveItems; i++)
-                {
-                    index = GetAddIndex(i);
-                    item = _arrTimings[index];
-                    if (item == null)
-                    {
-                        continue;
-                    }
-                    queItems.Enqueue(item);
-                }
-                _currentIndex = GetAddIndex(moveItems);
-                _lastTick = curTick;
-            }
-        }
-        /// <summary>
-        /// 添加值到指定时间
-        /// </summary>
-        /// <param name="value">值</param>
-        /// <param name="time">时间(-1则为当前时间)</param>
-        /// <returns>返回加到刻度索引</returns>
-        public int AddValue(T value, long time = -1)
-        {
-            int moveItems = 0;
-            if (time > 0)
-            {
-                moveItems = GetMoveCount(time, out _);
-            }
-            
-            ConcurrentDictionary<T, bool> dic = null;
-
-            int index= GetAddIndex(moveItems);
-
-            dic = _arrTimings[index];
-
-            dic[value] = true;
-            return index;
-        }
-
-
-
-
-        /// <summary>
-        /// 获取上一次判断到现在为止，经历了几个时间刻度
-        /// </summary>
-        /// <param name="time">当前时间</param>
-        /// <param name="curTick">计算出来的当前刻度</param>
-        /// <returns>返回经历了几个刻度</returns>
-        private int GetMoveCount(long time,out long curTick) 
-        {
-            curTick = time / _scale;
-            int moveItems = (int)Math.Abs(curTick - _lastTick);
-            if (moveItems > _arrTimings.Length)
-            {
-                moveItems = _arrTimings.Length;
-            }
-            return moveItems;
-        }
-
-        /// <summary>
-        /// 获取加值后的当前索引
-        /// </summary>
-        /// <param name="addCount"></param>
-        /// <returns></returns>
-        private int GetAddIndex(int addCount) 
-        {
-            int ret = _currentIndex + addCount;
-            return ret % _arrTimings.Length;
-        }
-        /// <summary>
-        /// 释放
-        /// </summary>
-        public void Dispose()
-        {
-            ConcurrentDictionary<T, bool> item = null;
-            lock (_arrTimings)
+            lock (_gate)
             {
                 for (int i = 0; i < _arrTimings.Length; i++)
                 {
-                    item = _arrTimings[i];
-                    if (item == null)
-                    {
-                        continue;
-                    }
-                    item.Clear();
-                    _arrTimings[i] = null;
+                    _arrTimings[i].Clear();
+                    _pending[i] = null;
                 }
-                _arrTimings = null;
+            }
+        }
+
+        /// <summary>推进到指定时间。跨多圈时每个槽只返回一次。</summary>
+        public void MoveToTime(long curTime, Queue<ConcurrentDictionary<T, bool>> queItems)
+        {
+            ObjectDisposedException.ThrowIf(!TryMoveToTime(curTime, queItems), this);
+        }
+
+        internal bool TryMoveToTime(long curTime, Queue<ConcurrentDictionary<T, bool>> queItems)
+        {
+            lock (_gate)
+            {
+                if (_disposed)
+                {
+                    return false;
+                }
+                long tick = curTime / _scale;
+                if (tick <= _lastTick)
+                {
+                    return true;
+                }
+                long delta = tick - _lastTick;
+                int steps = (int)Math.Min(delta, _arrTimings.Length);
+                // 先发布下一个写入槽，后续激活延时数据时不阻塞普通添加。
+                int start = _currentIndex;
+                _currentIndex = GetAddIndex(delta);
+                _lastTick = tick;
+                for (int i = 0; i < steps; i++)
+                {
+                    int index = (int)(((long)start + i) % _arrTimings.Length);
+                    var slot = _arrTimings[index];
+                    var pending = _pending[index];
+                    if (pending != null)
+                    {
+                        foreach (var pair in pending)
+                        {
+                            if (pair.Value <= tick)
+                            {
+                                slot[pair.Key] = true;
+                                pending.Remove(pair.Key);
+                            }
+                        }
+                        if (pending.Count == 0)
+                        {
+                            _pending[index] = null;
+                        }
+                    }
+                    queItems.Enqueue(slot);
+                }
+                return true;
+            }
+        }
+
+        /// <summary>默认从下一个刻度开始巡检，指定时间则延迟到该时间首次激活。</summary>
+        public int AddValue(T value, long time = -1)
+        {
+            if (time <= 0)
+            {
+                // 普通添加只依赖一次游标快照。槽字典在整个生命周期内不替换。
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                int index = _currentIndex;
+                var slot = _arrTimings[index];
+                slot[value] = true;
+                if (_disposed)
+                {
+                    slot.TryRemove(value, out _);
+                    throw new ObjectDisposedException(nameof(TimingCircle<T>));
+                }
+                return index;
+            }
+
+            // 指定首次到期时间时，需要与推进操作一致地读取刻度、游标及待激活表。
+            lock (_gate)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                long due = time / _scale + (time % _scale > 0 ? 1 : 0);
+                if (due > _lastTick)
+                {
+                    int index = GetAddIndex(due - _lastTick - 1);
+                    _arrTimings[index].TryRemove(value, out _);
+                    (_pending[index] ??= new Dictionary<T, long>())[value] = due;
+                    return index;
+                }
+
+                _pending[_currentIndex]?.Remove(value);
+                _arrTimings[_currentIndex][value] = true;
+                return _currentIndex;
+            }
+        }
+
+        private int GetAddIndex(long count)
+        {
+            return (int)((_currentIndex + count % _arrTimings.Length) % _arrTimings.Length);
+        }
+
+        /// <summary>释放所有槽位中的连接引用。</summary>
+        public void Dispose()
+        {
+            lock (_gate)
+            {
+                if (!_disposed)
+                {
+                    _disposed = true;
+                    Clear();
+                }
             }
         }
     }

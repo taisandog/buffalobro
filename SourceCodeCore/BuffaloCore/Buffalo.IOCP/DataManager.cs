@@ -6,6 +6,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net.Sockets;
+using System.Threading;
 
 namespace Buffalo.IOCP
 {
@@ -165,6 +166,7 @@ namespace Buffalo.IOCP
                 lock (diclp)
                 {
                     diclp.Clear();
+                    UpdateOldest(diclp);
                 }
             }
             diclp = null;
@@ -277,145 +279,112 @@ namespace Buffalo.IOCP
         /// <param name="dataPacket"></param>
         public void AddReceive(DataPacketBase dataPacket)
         {
-
-            DataPacketBase dp = null;
-            LinkedDictionary<object, DataPacketBase> diclp = _lostPacket;
-            if (diclp != null)
+            var packets = _lostPacket;
+            if (packets == null || dataPacket.PacketID is not string packetId)
             {
-                lock (diclp)
-                {
-
-                    dp = diclp.RemoveKey(dataPacket.PacketID);
-                }
-                if (dp != null)
-                {
-                    if (dataPacket.NetProtocol.ShowError)
-                    {
-                        string str = String.Format("Receive Packet,ID:{0},", dp.PacketID);
-                        dataPacket.NetProtocol.Log(str);
-                    }
-                }
-
-
-
+                return;
             }
-
+            DataPacketBase? packet;
+            lock (packets)
+            {
+                packet = packets.RemoveKey(packetId);
+                UpdateOldest(packets);
+            }
+            if (packet != null && dataPacket.NetProtocol?.ShowError == true)
+            {
+                dataPacket.NetProtocol.Log($"收到回应包，编号 {packet.PacketID}");
+            }
         }
 
-        private DateTime _lastCeckResend = DateTime.MinValue;
+        // 在丢包表的锁内更新，时间轮读取时无需获取业务锁。
+        private long _oldestSendTick = long.MaxValue;
+        internal long OldestSendTick => Volatile.Read(ref _oldestSendTick);
 
-        /// <summary>
-        /// 将超时的数据添加到要以送的列表
-        /// </summary>
-        /// <param name="timeResend"></param>
-        public void CheckResend(int timeResend,DateTime nowDate)
+        private void UpdateOldest(LinkedDictionary<object, DataPacketBase> packets)
         {
-            if (nowDate.Subtract(_lastCeckResend).TotalMilliseconds< (timeResend/2)) 
+            long oldest = packets.OldestNode?.Value.Value.SendTick ?? long.MaxValue;
+            long previous = Interlocked.Exchange(ref _oldestSendTick, oldest);
+            var socket = _socket;
+            if (oldest < previous && socket != null)
             {
-                return;
+                Volatile.Read(ref socket.ScheduleOwner)?.Request(socket);
             }
-            LinkedDictionary<object, DataPacketBase> diclp = _lostPacket;
-            ConcurrentQueue<DataPacketBase> queSend = _sendPacket;
+        }
 
-            if (diclp == null)
+        /// <summary>兼容调用方指定当前时间的重发检查。</summary>
+        public void CheckResend(int timeResend, DateTime nowDate)
+        {
+            CheckResend(timeResend, nowDate, 0);
+        }
+
+        internal void CheckResend(int timeResend, long now)
+        {
+            CheckResend(timeResend, null, now);
+        }
+
+        private void CheckResend(int interval, DateTime? wallTime, long now)
+        {
+            var packets = _lostPacket;
+            var send = _sendPacket;
+            if (packets == null || send == null)
             {
                 return;
             }
-            if (queSend == null)
+
+            bool added = false;
+            lock (packets)
             {
-                return;
-            }
-            if (diclp.Count <= 0)
-            {
-                return;
-            }
-            _lastCeckResend = nowDate;
-            DateTime dt = nowDate;
-            DataPacketBase dp = null;
-            Queue<object> lstRemoveLost = new Queue<object>();
-            bool hasAdd=false;
-            lock (diclp)
-            {
-                foreach (LinkedValueNode<object, DataPacketBase> kvp in diclp.GetEnumeratorOldToNew())
+                while (packets.OldestNode is { } node)
                 {
-                    dp = kvp.Value;
-
-                    if (dt.Subtract(dp.SendTime).TotalMilliseconds < timeResend)
+                    var packet = node.Value.Value;
+                    bool expired = wallTime.HasValue
+                        ? (wallTime.Value - packet.SendTime).TotalMilliseconds >= interval
+                        : now - packet.SendTick >= interval;
+                    if (!expired)
                     {
                         break;
                     }
-                    if (NeedAddResend(dp))
+                    packets.Remove(node);
+                    if (packet.MaxResend == 0 || packet.ResendCount < packet.MaxResend)
                     {
-                        queSend.Enqueue(dp);
-                        dp._resendCount++;
-
-                        hasAdd = true;
+                        packet._resendCount++;
+                        send.Enqueue(packet);
+                        added = true;
                     }
-                    lstRemoveLost.Enqueue(kvp.Key);
                 }
-                foreach (object packId in lstRemoveLost)
-                {
-                    diclp.Remove(packId);
-                }
-               
+                UpdateOldest(packets);
             }
-            queSend = null;
-            lstRemoveLost.Clear();
-            lstRemoveLost = null;
-            if (hasAdd && _socket != null) 
+            if (added)
             {
-                _socket.RunSend();
+                _socket?.RunSend();
             }
-        }
-        /// <summary>
-        /// 是否要加到重发列表
-        /// </summary>
-        /// <param name="dp"></param>
-        /// <returns></returns>
-        private bool NeedAddResend(DataPacketBase dp) 
-        {
-            if (IsLostPacketFull) 
-            {
-                return false;
-            }
-            if (dp.MaxResend == 0) 
-            {
-                return true;
-            }
-            return dp.ResendCount < dp.MaxResend;
         }
 
         /// <summary>
         /// 获取要发送的数据，需要验证重发，如果返回null,就是没数据发
         /// </summary>
         /// <returns></returns>
-        public DataPacketBase GetData()
+        public DataPacketBase? GetData()
         {
-
-            DataPacketBase dataPacket = null;
-            ConcurrentQueue<DataPacketBase> queSend = _sendPacket;
-            if (queSend!=null)
+            var send = _sendPacket;
+            if (send == null || !send.TryDequeue(out var dataPacket))
             {
-                
-                if(!queSend.TryDequeue(out dataPacket))
-                {
-                    return null;
-                }
-
+                return null;
             }
-            if (dataPacket.IsLost)
-            {//如果是要回应的要就放到回应的队列
-                LinkedDictionary<object, DataPacketBase> diclp = _lostPacket;
-                if (diclp != null && !IsLostPacketFull)
+            var packets = _lostPacket;
+            if (dataPacket.IsLost && packets != null && dataPacket.PacketID is string packetId)
+            {
+                lock (packets)
                 {
-                    dataPacket.SendTime = DateTime.Now;
-                    lock (diclp)
+                    if (packets.Count < _maxLostMessagePool)
                     {
-                        diclp[dataPacket.PacketID] = dataPacket;
-                        TrimLostPacket(diclp);
+                        dataPacket.SendTime = DateTime.Now;
+                        dataPacket.SendTick = HeartManager.Now;
+                        packets[packetId] = dataPacket;
+                        TrimLostPacket(packets);
+                        UpdateOldest(packets);
                     }
                 }
-                
             }
             return dataPacket;
         }

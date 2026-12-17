@@ -118,6 +118,21 @@ namespace Buffalo.IOCP.DataProtocol
         }
 
         /// <summary>
+        /// 重置写入位置以复用数组，容量超过保留上限时归还数组。
+        /// </summary>
+        internal void Reset(int maxRetainedCapacity)
+        {
+            if (_rentedBuffer?.Length > maxRetainedCapacity)
+            {
+                Clear();
+            }
+            else
+            {
+                _index = 0;
+            }
+        }
+
+        /// <summary>
         /// 清空已写内容并将底层缓冲区归还到 ArrayPool
         /// </summary>
         public void Clear()

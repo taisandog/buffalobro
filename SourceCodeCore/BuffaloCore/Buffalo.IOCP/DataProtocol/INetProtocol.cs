@@ -267,22 +267,5 @@ namespace Buffalo.IOCP.DataProtocol
                 minimumSegmentSize: segmentSize,
                 useSynchronizationContext: false);
         }
-
-        /// <summary>
-        /// 创建发送方向的 Pipe 配置（默认共享内存池、内联调度减少线程切换）
-        /// </summary>
-        /// <returns>发送 PipeOptions</returns>
-        public virtual PipeOptions CreateSendPipeOptions()
-        {
-            int segmentSize = BufferLength > 4096 ? BufferLength : 4096;
-            return new PipeOptions(
-                pool: MemoryPool<byte>.Shared,
-                readerScheduler: PipeScheduler.Inline,
-                writerScheduler: PipeScheduler.Inline,
-                pauseWriterThreshold: 0,
-                resumeWriterThreshold: 0,
-                minimumSegmentSize: segmentSize,
-                useSynchronizationContext: false);
-        }
     }
 }

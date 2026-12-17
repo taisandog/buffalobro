@@ -48,6 +48,8 @@ namespace Buffalo.IOCP.DataProtocol
         /// 单批吸纳/合并的最大字节数（64KB）
         /// </summary>
         private const int MaxBatchBytes = 64 * 1024;
+        // 允许常规批次在写完最后一个包后超过水位，避免下一批重新租借同样大小的数组。
+        private const int MaxRetainedSendBufferBytes = 2 * MaxBatchBytes;
 
         #region 事件与TLS流
         /// <summary>
@@ -213,18 +215,13 @@ namespace Buffalo.IOCP.DataProtocol
             get { return _receivePipe?.Reader; }
         }
 
-        /// <summary>
-        /// 发送方向的 Pipeline 实例（按需延迟初始化）
-        /// </summary>
-        private Pipe? _sendPipe;
-
         private const int IoIdle = 0;
         private const int IoActive = 1;
         private const int IoClosed = 2;
         private CancellationTokenSource? _cts;
         private readonly CancellationToken _connectionToken;
         private int _receiveState = IoIdle;
-        private int _sendState = IoIdle;
+        private int _isSending = 0;
         private int _isClosed = 0;
         private int _hasHandledClose = 0;
         private volatile string? _pendingCloseReason;
@@ -248,13 +245,58 @@ namespace Buffalo.IOCP.DataProtocol
         /// </summary>
         protected int _outTime;
 
+        internal Buffalo.Kernel.Collections.TimelineManager? ScheduleOwner;
+        private long _lastReceiveTick;
+        private long _lastSendTick;
+        private DateTime _lastReceiveTime;
+        private DateTime _lastSendTime;
+
+        internal long LastReceiveTick => Volatile.Read(ref _lastReceiveTick);
+        internal long LastSendTick => Volatile.Read(ref _lastSendTick);
+        internal bool IsClosing => Volatile.Read(ref _isClosed) != 0 || LastReceiveTick == long.MinValue;
+
+        // 收包与超时抢占同一个时间戳。超时一旦认领成功，后来的收包不能撤回关闭。
+        internal bool TryClaimTimeout(long observed)
+        {
+            return observed != long.MinValue &&
+                Interlocked.CompareExchange(ref _lastReceiveTick, long.MinValue, observed) == observed;
+        }
+
+        private void RecordReceive(DateTime time, long tick)
+        {
+            long previous;
+            do
+            {
+                previous = LastReceiveTick;
+                if (previous == long.MinValue)
+                {
+                    return;
+                }
+            }
+            while (Interlocked.CompareExchange(ref _lastReceiveTick, tick, previous) != previous);
+            _lastReceiveTime = time;
+            if (tick < previous)
+            {
+                Volatile.Read(ref ScheduleOwner)?.Request(this);
+            }
+        }
+
+        private void RecordSend(DateTime time, long tick)
+        {
+            _lastSendTime = time;
+            if (Interlocked.Exchange(ref _lastSendTick, tick) > tick)
+            {
+                Volatile.Read(ref ScheduleOwner)?.Request(this);
+            }
+        }
+
         /// <summary>
-        /// 最后收到数据时间
+        /// 最后收到数据时间。外部赋值时将相对时间同步给调度器。
         /// </summary>
         public DateTime LastReceiveTime
         {
-            set;
-            get;
+            set => RecordReceive(value, HeartManager.Now + (value - DateTime.Now).Ticks / TimeSpan.TicksPerMillisecond);
+            get => _lastReceiveTime;
         }
 
         /// <summary>
@@ -262,8 +304,8 @@ namespace Buffalo.IOCP.DataProtocol
         /// </summary>
         public DateTime LastSendTime
         {
-            set;
-            get;
+            set => RecordSend(value, HeartManager.Now + (value - DateTime.Now).Ticks / TimeSpan.TicksPerMillisecond);
+            get => _lastSendTime;
         }
 
         protected IPEndPoint? _remoteIP;
@@ -330,7 +372,7 @@ namespace Buffalo.IOCP.DataProtocol
         /// </summary>
         protected bool IsSend
         {
-            get { return Volatile.Read(ref _sendState) == IoActive; }
+            get { return Volatile.Read(ref _isSending) != 0; }
         }
 
         /// <summary>
@@ -428,8 +470,8 @@ namespace Buffalo.IOCP.DataProtocol
 
             _receivePipe = new Pipe(_netProtocol.CreateReceivePipeOptions());
 
-            LastSendTime = DateTime.Now;
-            LastReceiveTime = DateTime.Now;
+            _lastSendTime = _lastReceiveTime = DateTime.Now;
+            _lastSendTick = _lastReceiveTick = HeartManager.Now;
 
             if (_certConfig != null)
             {
@@ -437,8 +479,8 @@ namespace Buffalo.IOCP.DataProtocol
             }
             if (heartManager != null)
             {
-                heartManager.AddClient(this);
                 _heartmanager = heartManager;
+                heartManager.AddClient(this);
             }
         }
 
@@ -510,7 +552,7 @@ namespace Buffalo.IOCP.DataProtocol
         }
 
         /// <summary>
-        /// 无锁抢占触发后台批量 Pipeline 发送循环（空闲连接零驻留任务）
+        /// 无锁抢占触发后台批量发送循环（空闲连接零驻留任务）
         /// </summary>
         protected void TriggerSend()
         {
@@ -518,83 +560,56 @@ namespace Buffalo.IOCP.DataProtocol
             {
                 return;
             }
-            if (Interlocked.CompareExchange(ref _sendState, IoActive, IoIdle) == IoIdle)
+            if (Interlocked.CompareExchange(ref _isSending, 1, 0) == 0)
             {
                 _ = ProcessSendQueueAsync();
             }
         }
 
         /// <summary>
-        /// 异步批量排空发送队列，通过发送 Pipe 将多包连续编码进共享内存池并合并写入 Socket/SslStream
+        /// 异步批量排空发送队列：将队列中多个待发包连续编码进池化缓冲（ArrayPool），一次合并写入 Socket/SslStream
         /// </summary>
         private async Task ProcessSendQueueAsync()
         {
-            bool ownsSendPipe = true;
+            bool ownsSendLock = true;
+            CancellationToken token = _connectionToken;
             try
             {
-                if (Volatile.Read(ref _isClosed) != 0)
-                {
-                    return;
-                }
-
-                Pipe sendPipe = _sendPipe ??= new Pipe(_netProtocol.CreateSendPipeOptions());
-                PipeWriter writer = sendPipe.Writer;
-                PipeReader reader = sendPipe.Reader;
-                CancellationToken token = _connectionToken;
+                using PooledByteBufferWriter sendBuffer = new PooledByteBufferWriter();
 
                 while (true)
                 {
                     while (Volatile.Read(ref _isClosed) == 0 && Connected && !token.IsCancellationRequested)
                     {
-                        int batchCount = WriteSendBatch(writer);
-                        if (batchCount == 0)
+                        WriteSendBatch(sendBuffer);
+                        if (sendBuffer.WrittenCount == 0)
                         {
                             break;
                         }
 
-                        FlushResult flushResult = await writer.FlushAsync(token).ConfigureAwait(false);
-                        if (flushResult.IsCanceled || flushResult.IsCompleted)
-                        {
-                            break;
-                        }
-
-                        if (reader.TryRead(out ReadResult readResult))
-                        {
-                            ReadOnlySequence<byte> outBuffer = readResult.Buffer;
-                            try
-                            {
-                                if (!outBuffer.IsEmpty)
-                                {
-                                    await SendSequenceAsync(outBuffer, token).ConfigureAwait(false);
-                                    LastSendTime = DateTime.Now;
-                                }
-                            }
-                            finally
-                            {
-                                reader.AdvanceTo(outBuffer.End);
-                            }
-                        }
+                        await SendMemoryAsync(sendBuffer.WrittenMemory, token).ConfigureAwait(false);
+                        RecordSend(DateTime.Now, HeartManager.Now);
+                        sendBuffer.Reset(MaxRetainedSendBufferBytes);
                     }
 
-                    ownsSendPipe = false;
-                    ReleaseSendOwnership();
+                    // 先释放发送权，再复查队列，防止与并发 TriggerSend 丢失唤醒
+                    ownsSendLock = false;
+                    Interlocked.Exchange(ref _isSending, 0);
 
                     DataManager? dm = _dataManager;
                     if (Volatile.Read(ref _isClosed) != 0 || !Connected || token.IsCancellationRequested || dm == null || dm.IsSendQueueEmpty)
                     {
                         break;
                     }
-                    if (Interlocked.CompareExchange(ref _sendState, IoActive, IoIdle) != IoIdle)
+                    if (Interlocked.CompareExchange(ref _isSending, 1, 0) != 0)
                     {
                         break;
                     }
-                    ownsSendPipe = true;
+                    ownsSendLock = true;
                 }
             }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (ObjectDisposedException)
+            catch (Exception ex) when ((ex is OperationCanceledException or ObjectDisposedException)
+                && (token.IsCancellationRequested || Volatile.Read(ref _isClosed) != 0))
             {
             }
             catch (Exception ex)
@@ -616,33 +631,21 @@ namespace Buffalo.IOCP.DataProtocol
             }
             finally
             {
-                if (ownsSendPipe)
+                if (ownsSendLock)
                 {
-                    ReleaseSendOwnership();
+                    Interlocked.Exchange(ref _isSending, 0);
                 }
             }
         }
 
-        private void ReleaseSendOwnership()
-        {
-            // 若关闭时仍在发送，由当前循环在底层写入结束后释放管道。
-            if (Interlocked.CompareExchange(ref _sendState, IoIdle, IoActive) == IoClosed)
-            {
-                CompletePipe(Interlocked.Exchange(ref _sendPipe, null));
-            }
-        }
-
         /// <summary>
-        /// 同步将一批待发数据包编码写入发送 PipeWriter（减少异步状态机字段并兼容 C# 12 Span 限制）
+        /// 同步将一批待发数据包连续编码写入目标缓冲写入器（减少系统调用与中间数组分配）
         /// </summary>
-        /// <param name="writer">发送管道写入器</param>
-        /// <returns>本次写入的数据包个数</returns>
-        private int WriteSendBatch(PipeWriter writer)
+        /// <param name="writer">目标缓冲写入器</param>
+        private void WriteSendBatch(PooledByteBufferWriter writer)
         {
-            int batchCount = 0;
-            int batchBytes = 0;
-
-            while (batchBytes < MaxBatchBytes)
+            // 按编码后的字节数判断水位，每个包仍一次完整写入。
+            while (writer.WrittenCount < MaxBatchBytes)
             {
                 DataPacketBase? dataPacket = null;
                 lock (_lokRootObject)
@@ -657,50 +660,32 @@ namespace Buffalo.IOCP.DataProtocol
                     break;
                 }
 
-                batchCount++;
                 if (dataPacket.IsRaw)
                 {
                     ReadOnlySpan<byte> rawSpan = dataPacket.GetPayloadSpan();
                     if (!rawSpan.IsEmpty)
                     {
                         writer.Write(rawSpan);
-                        batchBytes += rawSpan.Length;
                     }
                 }
                 else
                 {
                     _netProtocol.WritePacket(dataPacket, writer);
-                    batchBytes += dataPacket.Length > 0 ? dataPacket.Length : _netProtocol.PACKET_LENGHT;
                 }
             }
-
-            return batchCount;
         }
 
         /// <summary>
-        /// 将只读序列完整发送到底层 Socket 或 TLS 流
+        /// 将连续只读内存块完整发送到底层 Socket 或 TLS 流（自动处理内核发送缓冲满时的部分写入）
         /// </summary>
-        /// <param name="buffer">编码后的数据序列</param>
+        /// <param name="memory">编码后的连续待发数据</param>
         /// <param name="token">取消令牌</param>
-        private async ValueTask SendSequenceAsync(ReadOnlySequence<byte> buffer, CancellationToken token)
+        private async ValueTask SendMemoryAsync(ReadOnlyMemory<byte> memory, CancellationToken token)
         {
             SslStream? tls = _tlsStream;
             if (tls != null)
             {
-                if (buffer.IsSingleSegment)
-                {
-                    await tls.WriteAsync(buffer.First, token).ConfigureAwait(false);
-                }
-                else
-                {
-                    foreach (ReadOnlyMemory<byte> segment in buffer)
-                    {
-                        if (!segment.IsEmpty)
-                        {
-                            await tls.WriteAsync(segment, token).ConfigureAwait(false);
-                        }
-                    }
-                }
+                await tls.WriteAsync(memory, token).ConfigureAwait(false);
                 return;
             }
 
@@ -710,30 +695,6 @@ namespace Buffalo.IOCP.DataProtocol
                 return;
             }
 
-            if (buffer.IsSingleSegment)
-            {
-                await SendMemoryToSocketAsync(socket, buffer.First, token).ConfigureAwait(false);
-            }
-            else
-            {
-                foreach (ReadOnlyMemory<byte> segment in buffer)
-                {
-                    if (!segment.IsEmpty)
-                    {
-                        await SendMemoryToSocketAsync(socket, segment, token).ConfigureAwait(false);
-                    }
-                }
-            }
-        }
-
-        /// <summary>
-        /// 将单段只读内存完整写入 Socket（自动处理内核发送缓冲满时的部分写入）
-        /// </summary>
-        /// <param name="socket">目标 Socket</param>
-        /// <param name="memory">待发送内存块</param>
-        /// <param name="token">取消令牌</param>
-        private static async ValueTask SendMemoryToSocketAsync(Socket socket, ReadOnlyMemory<byte> memory, CancellationToken token)
-        {
             while (!memory.IsEmpty)
             {
                 int sent = await socket.SendAsync(memory, SocketFlags.None, token).ConfigureAwait(false);
@@ -873,7 +834,7 @@ namespace Buffalo.IOCP.DataProtocol
                         break;
                     }
 
-                    LastReceiveTime = DateTime.Now;
+                    RecordReceive(DateTime.Now, HeartManager.Now);
                     writer.Advance(bytesRead);
                     int chunkTotal = bytesRead;
 
@@ -900,6 +861,7 @@ namespace Buffalo.IOCP.DataProtocol
                                 _pendingCloseReason = "Client Close";
                                 break;
                             }
+                            RecordReceive(DateTime.Now, HeartManager.Now);
                             writer.Advance(moreRead);
                             chunkTotal += moreRead;
                         }
@@ -1163,7 +1125,7 @@ namespace Buffalo.IOCP.DataProtocol
 
             try
             {
-                _heartmanager?.RemoveSocket(this);
+                Volatile.Read(ref ScheduleOwner)?.RemoveSocket(this);
             }
             catch { }
 
@@ -1186,18 +1148,13 @@ namespace Buffalo.IOCP.DataProtocol
                 catch { }
             }
 
-            // 已启动的收发循环会在停止使用各自的缓冲后完成管道。
+            // 已启动的接收循环会在停止使用缓冲后完成接收管道。
             int receiveState = Interlocked.Exchange(ref _receiveState, IoClosed);
             Pipe? recPipe = Interlocked.Exchange(ref _receivePipe, null);
             if (receiveState == IoIdle)
             {
                 CompletePipe(recPipe);
                 ReleaseReceiveResources();
-            }
-
-            if (Interlocked.Exchange(ref _sendState, IoClosed) == IoIdle)
-            {
-                CompletePipe(Interlocked.Exchange(ref _sendPipe, null));
             }
 
             CloseTlsStream();

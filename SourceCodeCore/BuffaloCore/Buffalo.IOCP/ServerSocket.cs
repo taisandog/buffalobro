@@ -312,6 +312,8 @@ namespace Buffalo.IOCP
             }
 
             _listenSocket.Listen(backlog);
+            // AcceptAsync 可能同步完成，首个连接创建前必须已经可以注册心跳。
+            _heardmanager?.EnsureStarted();
             
             _socketAsyncEventArgs = new SocketAsyncEventArgs();
             _socketAsyncEventArgs.Completed += new EventHandler<SocketAsyncEventArgs>(AsyncAccept);
@@ -322,10 +324,6 @@ namespace Buffalo.IOCP
             if (Util.HasShowLog(_message))
             {
                 _message.Log("Server start.");
-            }
-            if (_heardmanager != null && !_heardmanager.Running)
-            {
-                _heardmanager.StartHeart();
             }
         }
 
