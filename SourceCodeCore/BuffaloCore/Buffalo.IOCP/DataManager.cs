@@ -100,18 +100,6 @@ namespace Buffalo.IOCP
         }
        
         /// <summary>
-        /// 发送队列是否为空（O(1) 无锁检查）
-        /// </summary>
-        public bool IsSendQueueEmpty
-        {
-            get
-            {
-                ConcurrentQueue<DataPacketBase> queSend = _sendPacket;
-                return queSend == null || queSend.IsEmpty;
-            }
-        }
-
-        /// <summary>
         /// 发送列表是否已满
         /// </summary>
         public bool IsSendPacketFull
@@ -220,9 +208,9 @@ namespace Buffalo.IOCP
                 return "Connect is Close";
             }
             object mergeTag = dataPacket.MergeTag;
-            if (mergeTag != null)
+            string packetId = dataPacket.PacketID;
+            if (mergeTag != null || !_netProtocol.IsEmptyPacketId(packetId))
             {
-                string packetId = dataPacket.PacketID;
                 if (CheckExists(queSend, mergeTag, packetId))
                 {
                     return "merge same Tag";

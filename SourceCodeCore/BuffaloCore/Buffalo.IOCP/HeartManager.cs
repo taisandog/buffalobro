@@ -152,7 +152,7 @@ namespace Buffalo.IOCP
             long deadline = long.MaxValue;
             if (TimeOut > 0)
             {
-                deadline = socket.LastReceiveTick + TimeOut;
+                deadline = Math.Min(deadline, socket.LastReceiveTick + TimeOut);
             }
             if (NeedSendheart && TimeHeartSource > 0)
             {

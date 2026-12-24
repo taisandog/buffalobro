@@ -119,63 +119,27 @@ namespace Buffalo.IOCP.DataProtocol
         /// <summary>
         /// 发送数据
         /// </summary>
-        /// <param name="packetId">包编号</param>
         /// <param name="data">数据</param>
-        /// <param name="mergeTag">合并标签</param>
-        /// <param name="isLost">是否判断丢失</param>
-        public FastDataPacket Send(int packetId, byte[]? data,
-             object? mergeTag = null, bool isLost = false)
+        /// <param name="lost">是否判断丢失</param>
+        /// param name="mergeTag">合并标签</param>
+        /// <param name="verify">是否验证</param>
+        public FastDataPacket Send(int packetId, byte[] data,
+             object mergeTag = null,bool isLost=false)
         {
-            FastDataPacket packet;
+            FastDataPacket packet = null;
             if (!Connected)
             {
                 packet = new FastDataPacket(packetId, data, false, _netProtocol);
                 return packet;
             }
             packet = new FastDataPacket(packetId, data, isLost, _netProtocol);
+            //packet.IsVerify = verify;
             packet.MergeTag = mergeTag;
-
+           
             _netProtocol.PutSendPacketEvent(packet);
             SendPacket(packet);
             return packet;
-        }
 
-        /// <summary>
-        /// 发送只读内存切片数据（Pipeline 零拷贝发送）
-        /// </summary>
-        /// <param name="packetId">包编号</param>
-        /// <param name="data">只读内存载荷</param>
-        /// <param name="mergeTag">合并标签</param>
-        /// <param name="isLost">是否判断丢失</param>
-        /// <returns>发送的数据包</returns>
-        public FastDataPacket Send(int packetId, ReadOnlyMemory<byte> data,
-            object? mergeTag = null, bool isLost = false)
-        {
-            FastDataPacket packet;
-            if (!Connected)
-            {
-                packet = new FastDataPacket(packetId, data, false, _netProtocol);
-                return packet;
-            }
-            packet = new FastDataPacket(packetId, data, isLost, _netProtocol);
-            packet.MergeTag = mergeTag;
-
-            _netProtocol.PutSendPacketEvent(packet);
-            SendPacket(packet);
-            return packet;
-        }
-
-        /// <summary>
-        /// 发送只读内存切片数据（自动递增包编号，Pipeline 零拷贝发送）
-        /// </summary>
-        /// <param name="data">只读内存载荷</param>
-        /// <param name="mergeTag">合并标签</param>
-        /// <param name="isLost">是否判断丢失</param>
-        /// <returns>发送的数据包</returns>
-        public FastDataPacket Send(ReadOnlyMemory<byte> data,
-            object? mergeTag = null, bool isLost = false)
-        {
-            return Send(NextId(), data, mergeTag, isLost);
         }
 
         public override DataPacketBase Send(byte[] data)

@@ -67,14 +67,14 @@ Web/API 入参（`ArgValues`）与统一返回值（`APIResault`）封装。存�
 
 ### Buffalo.IOCP — 网络库
 
-基于 Socket 的高性能网络通信组件，适用于自定义协议的长连接服务。
+基于 Windows 完成端口（IOCP）与 `System.IO.Pipelines` 的高性能网络通信组件，适用于自定义协议与 IoT 设备的长连接服务。
 
 主要能力包括：
 
 - `ServerSocket` 服务端：接入、收发、断开、错误与通知事件
-- 数据协议封装（`DataProtocol`）
-- 心跳管理、字节缓冲、连接信息管理
-- 与业务层通过事件回调解耦
+- **Pipeline 零拷贝 & 零字节防 Pin**：空闲连接零字节 IOCP 等待（不固定托管内存），收发直接复用 `MemoryPool<byte>.Shared` 与 `SequenceReader<byte>` / `IBufferWriter<byte>`
+- 协议扩展（`DataProtocol`）：内置 `FastNetAdapter` / `WebSocketAdapter`，支持继承 `ClientSocketBase` + `INetProtocol` + `DataPacketBase` 定制硬件/私有协议
+- 心跳与超时管理（`HeartManager`）、TLS/WSS 加密与事件回调解耦
 
 ### Buffalo.MongoDB — MongoDB 操作库
 
